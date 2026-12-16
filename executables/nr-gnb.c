@@ -205,15 +205,16 @@ static void rx_func(processingData_L1_t *info)
       for (int aa = 0; aa < fp->nb_antennas_rx; aa++) {
         const uint max_symb = fp->Ncp == NR_EXTENDED ? 12 : 14;
         for (int sym = 0; sym < max_symb; sym++)
-          apply_nr_rotation_symbol_RX(fp->symbols_per_slot,
-                                      fp->slots_per_subframe,
-                                      fp->timeshift_symbol_rotation,
-                                      fp->first_carrier_offset,
-                                      gNB->common_vars.rxdataF[aa] + soffset + sym * fp->ofdm_symbol_size,
-                                      fp->symbol_rotation[1],
-                                      fp->N_RB_UL,
-                                      slot_rx,
-                                      sym);
+          /* [graft] the RU FEP now applies fftshift_inplace itself, so the
+           * per-symbol rotation must use the fftshifted variant. */
+          apply_nr_rotation_symbol_fftshifted_RX(fp->symbols_per_slot,
+                                                 fp->slots_per_subframe,
+                                                 fp->timeshift_symbol_rotation,
+                                                 gNB->common_vars.rxdataF[aa] + soffset + sym * fp->ofdm_symbol_size,
+                                                 fp->symbol_rotation[1],
+                                                 fp->N_RB_UL,
+                                                 slot_rx,
+                                                 sym);
       }
     }
     phy_procedures_gNB_uespec_RX(gNB, frame_rx, slot_rx, &(*UL_INFO_p));

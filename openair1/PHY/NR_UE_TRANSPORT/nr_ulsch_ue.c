@@ -5,6 +5,7 @@
 /*!
  * \brief Top-level routines for transmission of the PUSCH TS 38.211 v 15.4.0
  */
+#include "utils.h"
 #include <stdint.h>
 #include "PHY/NR_REFSIG/dmrs_nr.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
@@ -12,9 +13,10 @@
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
 #include "PHY/MODULATION/nr_modulation.h"
-#include "PHY/MODULATION/modulation_common.h"
+#include "PHY/MODULATION/phy_ofdm_mod.h"
 #include "common/utils/assertions.h"
 #include "common/utils/nr/nr_common.h"
+#include "PHY/nr_phy_common/inc/nr_phy_common.h"
 #include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
 #include "PHY/NR_TRANSPORT/nr_sch_dmrs.h"
 #include "PHY/defs_nr_common.h"
@@ -157,7 +159,7 @@ static void map_data_ptrs(const unsigned int ptrsIdx, const c16_t *data, const c
   memcpy(out, data, sizeof(c16_t) * ptrsIdx);
   data += ptrsIdx;
   *(out + ptrsIdx) = *ptrs;
-  memcpy(out + ptrsIdx + 1, data, sizeof(c16_t) * NR_NB_SC_PER_RB - ptrsIdx - 1);
+  memcpy(out + ptrsIdx + 1, data, sizeof(c16_t) * (NR_NB_SC_PER_RB - ptrsIdx - 1));
 }
 
 /*
@@ -169,73 +171,12 @@ static void map_data_rb(const c16_t *data, c16_t *out)
 }
 
 /*
-This function is used when a PRB is on both sides of DC.
-The destination buffer in this case in not contiguous so REs are mapped on to a temporary buffer
-so that we can reuse the existing functions. Then it is copied to the destination buffer.
-*/
-static void map_over_dc(const unsigned int right_dc,
-                        const unsigned int num_cdm_no_data,
-                        const unsigned int fft_size,
-                        const unsigned int dmrs_per_rb,
-                        const unsigned int data_per_rb,
-                        const unsigned int delta,
-                        const unsigned int ptrsIdx,
-                        const c16_t **ptrs,
-                        const c16_t **dmrs,
-                        const c16_t **data,
-                        c16_t **out,
-                        map_dmrs_func_t map_data_dmrs_ptr,
-                        map_dmrs_func_t map_dmrs_ptr)
-{
-  // if first RE is DC no need to map in this function
-  if (right_dc == 0)
-    return;
-
-  c16_t *out_tmp = *out;
-  c16_t tmp_out_buf[NR_NB_SC_PER_RB];
-  const unsigned int left_dc = NR_NB_SC_PER_RB - right_dc;
-  /* copy out to temp buffer. incase we want to preserve the REs in the out buffer
-     as we call mapping of data in DMRS symbol after mapping DMRS REs
-  */
-  memcpy(tmp_out_buf, out_tmp, sizeof(c16_t) * left_dc);
-  out_tmp -= (fft_size - left_dc);
-  memcpy(tmp_out_buf + left_dc, out_tmp, sizeof(c16_t) * right_dc);
-
-  /* map on to temp buffer */
-  if (dmrs && data) {
-    map_data_dmrs_ptr(num_cdm_no_data, *data, tmp_out_buf);
-    *data += data_per_rb;
-  } else if (dmrs) {
-    map_dmrs_ptr(delta, *dmrs, tmp_out_buf);
-    *dmrs += dmrs_per_rb;
-  } else if (ptrs) {
-    map_data_ptrs(ptrsIdx, *data, *ptrs, tmp_out_buf);
-    *data += (NR_NB_SC_PER_RB - 1);
-    *ptrs += 1;
-  } else if (data) {
-    map_data_rb(*data, tmp_out_buf);
-    *data += NR_NB_SC_PER_RB;
-  } else {
-    DevAssert(false);
-  }
-
-  /* copy back to out buffer */
-  out_tmp = *out;
-  memcpy(out_tmp, tmp_out_buf, sizeof(c16_t) * left_dc);
-  out_tmp -= (fft_size - left_dc);
-  memcpy(out_tmp, tmp_out_buf + left_dc, sizeof(c16_t) * right_dc);
-  out_tmp += right_dc;
-  *out = out_tmp;
-}
-
-/*
 Holds params needed for PUSCH resoruce mapping
 */
 typedef struct {
   rnti_t rnti;
   unsigned int K_ptrs;
   unsigned int k_RE_ref;
-  unsigned int first_sc_offset;
   unsigned int fft_size;
   unsigned int num_rb_max;
   unsigned int symbols_per_slot;
@@ -260,10 +201,10 @@ typedef struct {
 } nr_phy_pxsch_params_t;
 
 /*
-Map all REs in one OFDM symbol
-This function operation is as follows:
-mapping is done on RB basis. if RB contains DC and if DC is in middle
-of the RB, then the mapping is done via map_over_dc().
+Map all REs in one OFDM symbol.
+txdataF is FFT shifted, i.e. the first negative frequency of the carrier is at
+index 0 and the REs of the whole carrier are contiguous, so the allocation is
+always a contiguous range of REs.
 */
 static void map_current_symbol(const nr_phy_pxsch_params_t p,
                                const bool dmrs_symbol,
@@ -276,9 +217,7 @@ static void map_current_symbol(const nr_phy_pxsch_params_t p,
                                map_data_dmrs_func_t map_data_dmrs_ptr)
 {
   const unsigned int abs_start_rb = p.bwp_start + p.start_rb;
-  const unsigned int start_sc = (p.first_sc_offset + abs_start_rb * NR_NB_SC_PER_RB) % p.fft_size;
-  const unsigned int dc_rb = (p.fft_size - start_sc) / NR_NB_SC_PER_RB;
-  const unsigned int rb_over_dc = (p.fft_size - start_sc) % NR_NB_SC_PER_RB;
+  const unsigned int start_sc = abs_start_rb * NR_NB_SC_PER_RB;
   const unsigned int n_cdm = p.num_cdm_no_data;
   const c16_t *data_tmp = *data;
   /* If current symbol is DMRS symbol */
@@ -289,17 +228,6 @@ static void map_current_symbol(const nr_phy_pxsch_params_t p,
     const c16_t *p_mod_dmrs = dmrs_seq + abs_start_rb * dmrs_per_rb;
     c16_t *out_tmp = out + start_sc;
     for (unsigned int rb = 0; rb < p.nb_rb; rb++) {
-      if (rb == dc_rb) {
-        // map RB at DC
-        if (rb_over_dc) {
-          // if DC is in middle of RB, the following function handles it.
-          map_over_dc(rb_over_dc, n_cdm, p.fft_size, dmrs_per_rb, data_per_rb, p.delta, 0, NULL, &p_mod_dmrs, NULL, &out_tmp, map_data_dmrs_ptr, map_dmrs_ptr);
-          continue;
-        } else {
-          // else just move the pointer and following function will map the rb
-          out_tmp -= p.fft_size;
-        }
-      }
       map_dmrs_ptr(p.delta, p_mod_dmrs, out_tmp);
       p_mod_dmrs += dmrs_per_rb;
       out_tmp += NR_NB_SC_PER_RB;
@@ -309,14 +237,6 @@ static void map_current_symbol(const nr_phy_pxsch_params_t p,
     if (map_data_dmrs_ptr) {
       c16_t *out_tmp = out + start_sc;
       for (unsigned int rb = 0; rb < p.nb_rb; rb++) {
-        if (rb == dc_rb) {
-          if (rb_over_dc) {
-            map_over_dc(rb_over_dc, n_cdm, p.fft_size, dmrs_per_rb, data_per_rb, p.delta, 0, NULL, &p_mod_dmrs, &data_tmp, &out_tmp, map_data_dmrs_ptr, map_dmrs_ptr);
-            continue;
-          } else {
-            out_tmp -= p.fft_size;
-          }
-        }
         map_data_dmrs_ptr(n_cdm, data_tmp, out_tmp);
         data_tmp += data_per_rb;
         out_tmp += NR_NB_SC_PER_RB;
@@ -324,58 +244,30 @@ static void map_current_symbol(const nr_phy_pxsch_params_t p,
     }
   /* If current symbol is a PTRS symbol */
   } else if (ptrs_symbol) {
-    const unsigned int first_ptrs_re = get_first_ptrs_re(p.rnti, p.K_ptrs, p.nb_rb, p.k_RE_ref) + start_sc;
-    const unsigned int ptrs_idx_re = (start_sc - first_ptrs_re) % NR_NB_SC_PER_RB; // PTRS RE index within RB
-    unsigned int non_ptrs_rb = (start_sc - first_ptrs_re) / NR_NB_SC_PER_RB; // number of RBs before the first PTRS RB
+    const unsigned int first_ptrs_re = get_first_ptrs_re(p.rnti, p.K_ptrs, p.nb_rb, p.k_RE_ref);
+    const unsigned int ptrs_idx_re = first_ptrs_re % NR_NB_SC_PER_RB; // PTRS RE index within RB
+    const unsigned int non_ptrs_rb = first_ptrs_re / NR_NB_SC_PER_RB; // number of RBs before the first PTRS RB
     int ptrs_idx_rb = -non_ptrs_rb; // RB count to check for PTRS RB
     c16_t *out_tmp = out + start_sc;
     const c16_t *p_mod_ptrs = ptrs_seq;
     /* map data to RBs before the first PTRS RB or if current RB has no PTRS */
     for (unsigned int rb = 0; rb < p.nb_rb; rb++) {
       if (rb < non_ptrs_rb || ptrs_idx_rb % p.K_ptrs) {
-        if (rb == dc_rb) {
-          if (rb_over_dc) {
-            map_over_dc(rb_over_dc, n_cdm, p.fft_size, 0, 0, p.delta, 0, NULL, NULL, &data_tmp, &out_tmp, map_data_dmrs_ptr, map_dmrs_ptr);
-            continue;
-          } else {
-            out_tmp -= p.fft_size;
-          }
-        }
         map_data_rb(data_tmp, out_tmp);
         data_tmp += NR_NB_SC_PER_RB;
-        out_tmp += NR_NB_SC_PER_RB;
       } else {
-        if (rb == dc_rb) {
-          if (rb_over_dc) {
-            map_over_dc(rb_over_dc, n_cdm, p.fft_size, 0, 0, p.delta, ptrs_idx_re, &p_mod_ptrs, NULL, &data_tmp, &out_tmp, map_data_dmrs_ptr, map_dmrs_ptr);
-            continue;
-          } else {
-            out_tmp -= p.fft_size;
-          }
-        }
         map_data_ptrs(ptrs_idx_re, data_tmp, p_mod_ptrs, out_tmp);
         p_mod_ptrs++; // increament once as only one PTRS RE per RB
         data_tmp += (NR_NB_SC_PER_RB - 1);
-        out_tmp += NR_NB_SC_PER_RB;
       }
+      out_tmp += NR_NB_SC_PER_RB;
       ptrs_idx_rb++;
     }
   } else {
     /* only data in this symbol */
-    c16_t *out_tmp = out + start_sc;
-    for (unsigned int rb = 0; rb < p.nb_rb; rb++) {
-      if (rb == dc_rb) {
-        if (rb_over_dc) {
-          map_over_dc(rb_over_dc, n_cdm, p.fft_size, 0, 0, p.delta, 0, NULL, NULL, &data_tmp, &out_tmp, map_data_dmrs_ptr, map_dmrs_ptr);
-          continue;
-        } else {
-          out_tmp -= p.fft_size;
-        }
-      }
-      map_data_rb(data_tmp, out_tmp);
-      data_tmp += NR_NB_SC_PER_RB;
-      out_tmp += NR_NB_SC_PER_RB;
-    }
+    const unsigned int nb_re = p.nb_rb * NR_NB_SC_PER_RB;
+    memcpy(out + start_sc, data_tmp, nb_re * sizeof(c16_t));
+    data_tmp += nb_re;
   }
   *data = data_tmp;
 }
@@ -429,8 +321,8 @@ static void map_symbols(const nr_phy_pxsch_params_t p,
   const c16_t *cur_data = data;
   uint8_t dmrs_symb_idx = 0;
   for (int l = p.start_symbol; l < p.start_symbol + p.num_symbols; l++) {
-    const bool dmrs_symbol = is_dmrs_symbol(l, p.dmrs_symb_pos);
-    const bool ptrs_symbol = is_ptrs_symbol(l, p.ptrs_symb_pos);
+    const bool dmrs_symbol = IS_BIT_SET(p.dmrs_symb_pos, l);
+    const bool ptrs_symbol = IS_BIT_SET(p.ptrs_symb_pos, l);
     c16_t mod_dmrs_amp[ALNARS_16_4(n_dmrs)] __attribute((aligned(16)));
     c16_t mod_ptrs_amp[ALNARS_16_4(p.nb_rb)] __attribute((aligned(16)));
     const uint32_t *gold = NULL;
@@ -465,37 +357,6 @@ static void map_symbols(const nr_phy_pxsch_params_t p,
   }
 }
 
-// Function to lookup beta offset value from Table 9.3-2 in TS 38.213
-static double get_beta_offset_csi(const uint8_t beta_offset_idx)
-{
-  static const double beta_offset_values[19] = {1.125,
-                                                1.250,
-                                                1.375,
-                                                1.625,
-                                                1.750,
-                                                2.000,
-                                                2.250,
-                                                2.500,
-                                                2.875,
-                                                3.125,
-                                                3.500,
-                                                4.000,
-                                                5.000,
-                                                6.250,
-                                                8.000,
-                                                10.000,
-                                                12.625,
-                                                15.875,
-                                                20.000};
-
-  if (beta_offset_idx >= sizeofArray(beta_offset_values)) {
-    LOG_E(PHY, "Invalid beta_offset_index %d, using default value\n", beta_offset_idx);
-    return beta_offset_values[9];
-  }
-
-  return beta_offset_values[beta_offset_idx];
-}
-
 static uint32_t get_d_factor_re(const uint32_t a, const uint32_t b)
 {
   uint32_t d_factor_re;
@@ -510,98 +371,14 @@ static uint32_t get_d_factor_re(const uint32_t a, const uint32_t b)
   return d_factor_re;
 }
 
-// Function to lookup beta offset value from Table 9.3-1 in TS 38.213
-static double get_beta_offset_harq_ack(uint8_t beta_offset_index)
-{
-  static const double beta_offset_values[21] = {
-      1.000, // Index 0
-      2.000, // Index 1
-      2.500, // Index 2
-      3.125, // Index 3
-      4.000, // Index 4
-      5.000, // Index 5
-      6.250, // Index 6
-      8.000, // Index 7
-      10.000, // Index 8
-      12.625, // Index 9
-      15.875, // Index 10
-      20.000, // Index 11
-      31.000, // Index 12
-      50.000, // Index 13
-      80.000, // Index 14
-      126.000, // Index 15
-      0.6, // Index 16
-      0.4, // Index 17
-      0.2, // Index 18
-      0.1, // Index 19
-      0.05, // Index 20
-  };
-
-  if (beta_offset_index > 20) {
-    LOG_E(PHY, "Invalid beta_offset_index %d, using default value\n", beta_offset_index);
-    return 20.000; // Default value using index 11
-  }
-
-  return beta_offset_values[beta_offset_index];
-}
-
-static double get_alpha_scaling_value(uint8_t alpha_scaling)
-{
-  switch (alpha_scaling) {
-    case 0:
-      return 0.5;
-    case 1:
-      return 0.65;
-    case 2:
-      return 0.8;
-    case 3:
-      return 1.0;
-    default:
-      AssertFatal(false, "Invalid alpha_scaling value %d, valid range is 0-3", alpha_scaling);
-      return 1.0;
-  }
-}
-
-/*
- * This function gets the CRC size of UCI according to 6.3.1.2.1 of 38.212
- */
-static int get_crc_uci(const uint32_t ouci)
-{
-  int L = 0;
-  if (ouci > 19) {
-    L = 11;
-  } else if (ouci > 11) {
-    L = 6;
-  } else {
-    L = 0;
-  }
-  return L;
-}
-
-static uint32_t get_Qd(const uint32_t ouci,
-                       double beta,
-                       double alpha,
-                       const uint32_t eff_bits,
-                       const uint32_t s1,
-                       const uint32_t s2,
-                       const uint32_t sub)
-{
-  // as described in section 6.3.2.4.1 of 38.212
-  if (ouci == 0)
-    return 0;
-  uint32_t first_term = ceil(((double)ouci + get_crc_uci(ouci)) * (double)beta * s1 / eff_bits);
-  uint32_t second_term = ceil(alpha * s2) - sub;
-  return (first_term < second_term) ? first_term : second_term;
-}
-
 /*
  * This function calculates the rate matching information for UCI multiplexing with PUSCH
  */
-static rate_match_info_uci_t calc_rate_match_info_uci(const NR_UE_ULSCH_t *ulsch_ue,
+static rate_match_info_uci_t calc_rate_match_info_uci(const nfapi_nr_ue_pusch_pdu_t *pusch_pdu,
+                                                      const nr_ptrs_info_t *ptrs_info,
                                                       const NR_UL_UE_HARQ_t *harq_process_ul_ue,
                                                       unsigned int *G)
 {
-  const nfapi_nr_ue_pusch_pdu_t *pusch_pdu = &ulsch_ue->pusch_pdu;
   // get beta offset
   uint8_t beta_offset_index = pusch_pdu->pusch_uci.beta_offset_harq_ack;
   double beta = get_beta_offset_harq_ack(beta_offset_index);
@@ -613,30 +390,16 @@ static rate_match_info_uci_t calc_rate_match_info_uci(const NR_UE_ULSCH_t *ulsch
   // Calculate sumKr (total bits in all code blocks)
   uint32_t sumKr = harq_process_ul_ue->K * harq_process_ul_ue->C;
 
-  uint16_t ul_dmrs_symb_pos = pusch_pdu->ul_dmrs_symb_pos;
-  // Calculate s1: total number of non-DMRS REs in allocation
-  int s1 = pusch_pdu->rb_size * NR_NB_SC_PER_RB * (pusch_pdu->nr_of_symbols - get_num_dmrs(ul_dmrs_symb_pos));
-
-  // Calculate s2: number of non-DMRS REs after first DMRS symbol
-  // __builtin_ctz returns the index of the first set bit
-  int first_dmrs_symbol = __builtin_ctz(ul_dmrs_symb_pos);
-  // mask with everything from (first_dmrs_symbol + 1) to the end
-  uint32_t range_mask = ((1U << pusch_pdu->nr_of_symbols) - 1) << pusch_pdu->start_symbol_index;
-  uint32_t post_dmrs_mask = range_mask & ~((1U << (first_dmrs_symbol + 1)) - 1);
-  // number of non-DMRS REs bits in that post-DMRS range
-  uint32_t non_dmrs_bits = post_dmrs_mask & ~ul_dmrs_symb_pos;
-  int num_non_dmrs_symbols = __builtin_popcount(non_dmrs_bits);
-  int s2 = num_non_dmrs_symbols * pusch_pdu->rb_size * NR_NB_SC_PER_RB;
-
-  if (ulsch_ue->ptrs_symbols) {
-    // for any OFDM symbol that does not carry DMRS of the PUSCH, M_UCI = M_PUSCH − M_PTRS
-    uint32_t non_dmrs_ptrs_mask = ulsch_ue->ptrs_symbols & ~ul_dmrs_symb_pos;
-    int ptrs_symb_in_alloc = __builtin_popcount(non_dmrs_ptrs_mask);
-    s1 -= (ptrs_symb_in_alloc * ulsch_ue->n_ptrs);
-    uint32_t ptrs_in_post_window = ulsch_ue->ptrs_symbols & post_dmrs_mask;
-    int num_ptrs_symbols_s2 = __builtin_popcount(ptrs_in_post_window);
-    s2 -= (num_ptrs_symbols_s2 * ulsch_ue->n_ptrs);
-  }
+  int s1 = 0;
+  int s2 = 0;
+  get_s1_s2(&s1,
+            &s2,
+            pusch_pdu->rb_size,
+            pusch_pdu->nr_of_symbols,
+            pusch_pdu->start_symbol_index,
+            pusch_pdu->ul_dmrs_symb_pos,
+            ptrs_info->ptrs_symbols,
+            ptrs_info->n_ptrs);
 
 
   rate_match_info_uci_t rminfo = {0};
@@ -666,7 +429,8 @@ static rate_match_info_uci_t calc_rate_match_info_uci(const NR_UE_ULSCH_t *ulsch
   // get the number of coded CSI part 2 symbols and bits, TS 38.212 section 6.3.2.4.1.3
   const double beta_csi2 = get_beta_offset_csi(pusch_pdu->pusch_uci.beta_offset_csi2);
   const uint16_t ocsi2 = pusch_pdu->pusch_uci.csi_payload.p2_bits;
-  rminfo.Q_dash_CSI2 = get_Qd(ocsi2, beta_csi2, alpha, sumKr, s1, s1, rminfo.Q_dash_ACK + rminfo.Q_dash_CSI1);
+  int sub = rminfo.Q_dash_CSI1 + (rminfo.O_ack > 2 ? rminfo.Q_dash_ACK : 0);
+  rminfo.Q_dash_CSI2 = get_Qd(ocsi2, beta_csi2, alpha, sumKr, s1, s1, sub);
   rminfo.E_uci_CSI2 = rminfo.Q_dash_CSI2 * nlqm;
 
   rminfo.G_ulsch = *G - (rminfo.E_uci_CSI1 + rminfo.E_uci_CSI2);
@@ -686,13 +450,13 @@ static rate_match_info_uci_t calc_rate_match_info_uci(const NR_UE_ULSCH_t *ulsch
   return rminfo;
 }
 
-static int initialize_mapping_resources(const NR_UE_ULSCH_t *ulsch_ue,
+static int initialize_mapping_resources(const nfapi_nr_ue_pusch_pdu_t *pusch_pdu,
+                                        const nr_ptrs_info_t *ptrs_info,
                                         uint32_t *m_ulsch_initial,
                                         uint32_t *m_uci_current)
 {
   if (!m_ulsch_initial || !m_uci_current)
     return -1;
-  const nfapi_nr_ue_pusch_pdu_t *pusch_pdu = &ulsch_ue->pusch_pdu;
   const uint8_t n_pusch_sym_all = pusch_pdu->nr_of_symbols;
   const uint16_t ul_dmrs_symb_pos = pusch_pdu->ul_dmrs_symb_pos;
   const uint8_t dmrs_type = pusch_pdu->dmrs_config_type;
@@ -703,8 +467,8 @@ static int initialize_mapping_resources(const NR_UE_ULSCH_t *ulsch_ue,
   // Initialize resources per symbol for ULSCH and UCI
   for (uint8_t i = 0; i < n_pusch_sym_all; i++) {
     uint8_t absolute_symbol_idx = pusch_pdu->start_symbol_index + i;
-    bool is_ptrs = (ulsch_ue->ptrs_symbols >> absolute_symbol_idx) & 0x01;
-    int ptrs_overhead = is_ptrs ? ulsch_ue->n_ptrs : 0;
+    bool is_ptrs = (ptrs_info->ptrs_symbols >> absolute_symbol_idx) & 0x01;
+    int ptrs_overhead = is_ptrs ? ptrs_info->n_ptrs : 0;
     if ((ul_dmrs_symb_pos >> absolute_symbol_idx) & 0x01) {
       // Calculate available data REs on DMRS symbols based on DMRS configuration
       m_ulsch_initial[i] = pusch_pdu->rb_size * data_re_on_dmrs_sym_per_prb - ptrs_overhead;
@@ -715,34 +479,6 @@ static int initialize_mapping_resources(const NR_UE_ULSCH_t *ulsch_ue,
     }
   }
   return 0;
-}
-
-// to compute the first non dmrs symbol and the first symbol after the first set of consecutive DMRS symbols
-static void get_first_uci_symbol(const uint8_t start_symbol,
-                                 const uint8_t num_symbols,
-                                 const uint16_t dmrs_map,
-                                 int *first_non_dmrs_sym,
-                                 int *after_dmrs_symb)
-{
-  // First non-DMRS symbol
-  const uint16_t last_sym = start_symbol + num_symbols;
-  for (uint_fast8_t s = start_symbol; s < last_sym; s++) {
-    if (!is_dmrs_symbol(s, dmrs_map)) {
-      *first_non_dmrs_sym = s;
-      break;
-    }
-  }
-
-  // Symbol after first consequtive DMRS symbol
-  const int first_dmrs_sym = get_next_dmrs_symbol_in_slot(dmrs_map, start_symbol, last_sym);
-  *after_dmrs_symb = first_dmrs_sym + 1;
-  while (is_dmrs_symbol(*after_dmrs_symb, dmrs_map) && *after_dmrs_symb < last_sym) {
-    (*after_dmrs_symb)++;
-  }
-
-  // Return relative symbol idx
-  *first_non_dmrs_sym -= start_symbol;
-  *after_dmrs_symb -= start_symbol;
 }
 
 static inline bool skip_mapping_current_uci(const uci_on_pusch_bit_type_t template, const uci_on_pusch_bit_type_t uci_type_to_map)
@@ -826,12 +562,14 @@ static void map_uci_common(struct map_uci_common_arg p)
         }
         total_placed++;
       }
-      if (p.uci_type_to_map == BIT_TYPE_CSI1 && p.resv_ack_pos_symb) {
+      if (p.uci_type_to_map != BIT_TYPE_ACK_RESERVED)
+        p.m_uci_current[sym]--;
+      if (p.uci_type_to_map == BIT_TYPE_CSI1 || p.uci_type_to_map == BIT_TYPE_CSI2) {
         uint32_t prev_re_offset = re_offset;
         re_offset += d_factor_re;
-        for (uint32_t i = 0; i < p.resv_ack_count_symb[sym] / p.nlqm; i++) {
-          uint32_t resv_re = (p.resv_ack_pos_symb[sym][i * p.nlqm] - symbol_start_bit_idx[sym]) / p.nlqm;
-          if (resv_re > prev_re_offset && resv_re <= re_offset)
+        for (uint32_t re = prev_re_offset + 1; re <= re_offset && re < uci_re_on_sym; re++) {
+          uci_on_pusch_bit_type_t t = p.template[symbol_start_bit_idx[sym] + (re * p.nlqm)];
+          if (skip_mapping_current_uci(t, p.uci_type_to_map))
             re_offset++;
         }
       } else {
@@ -866,6 +604,7 @@ static void map_overlapped_ack(uci_on_pusch_bit_type_t *template,
 {
   const int placeholder_start = (pusch_pdu->pusch_uci.harq_ack_bit_length == 1) ? 1 : 2;
   const int Qm = pusch_pdu->qam_mod_order;
+  const int nlqm = Qm * pusch_pdu->nrOfLayers;
   uint32_t ack_bits_marked = 0;
   for (uint8_t sym_iter = l1_c; sym_iter < pusch_pdu->nr_of_symbols; sym_iter++) {
     const uint32_t num_reserved_bits_on_sym = count_by_sym[sym_iter];
@@ -882,16 +621,16 @@ static void map_overlapped_ack(uci_on_pusch_bit_type_t *template,
     const int32_t num_ack_remaining = G_ack - ack_bits_marked;
     if (num_ack_remaining <= 0)
       continue;
-    AssertFatal(num_reserved_bits_on_sym % Qm == 0,
-                "reserved bits on symbol (%u) not a multiple of Qm (%d)\n",
+    AssertFatal(num_reserved_bits_on_sym % nlqm == 0,
+                "reserved bits on symbol (%u) not a multiple of nlqm (%d)\n",
                 num_reserved_bits_on_sym,
-                Qm);
-    const uint32_t num_reserved_re = num_reserved_bits_on_sym / Qm;
-    const uint32_t num_ack_re_remaining = num_ack_remaining / Qm;
+                nlqm);
+    const uint32_t num_reserved_re = num_reserved_bits_on_sym / nlqm;
+    const uint32_t num_ack_re_remaining = num_ack_remaining / nlqm;
     const uint32_t d_factor_re = get_d_factor_re(num_ack_re_remaining, num_reserved_re);
     for (uint32_t re = 0; re < num_reserved_re && ack_bits_marked < G_ack; re += d_factor_re) {
-      for (int b = 0; b < Qm; b++) {
-        uint32_t pos = reserved_indices_on_this_sym[re * Qm + b];
+      for (int b = 0; b < nlqm; b++) {
+        uint32_t pos = reserved_indices_on_this_sym[re * nlqm + b];
         int bit_in_group = pos % Qm;
         if (template[pos] == BIT_TYPE_ULSCH) // puncturing ULSCH
           template[pos] = (bit_in_group >= placeholder_start) ? BIT_TYPE_ACK_PLACEHOLDER : BIT_TYPE_ACK_RESERVED;
@@ -979,7 +718,8 @@ static void apply_template_to_codeword(uint8_t *codeword,
 /*
  * This function implements the UCI multiplexing on PUSCH according to TS 38.212 section 6.2.7.
  */
-static uci_on_pusch_bit_type_t *nr_data_control_mapping(const NR_UE_ULSCH_t *ulsch_ue,
+static uci_on_pusch_bit_type_t *nr_data_control_mapping(const nfapi_nr_ue_pusch_pdu_t *pusch_pdu,
+                                                        const nr_ptrs_info_t *ptrs_info,
                                                         uci_on_pusch_bit_type_t *template,
                                                         unsigned int G_ulsch,
                                                         rate_match_info_uci_t *rm_info,
@@ -992,7 +732,7 @@ static uci_on_pusch_bit_type_t *nr_data_control_mapping(const NR_UE_ULSCH_t *uls
 {
   if (!codeword || codeword_len == 0 || !template)
     return NULL;
-  const nfapi_nr_ue_pusch_pdu_t *pusch_pdu = &ulsch_ue->pusch_pdu;
+
   const uint8_t n_symbols = pusch_pdu->nr_of_symbols;
   if (n_symbols == 0 || n_symbols > NR_SYMBOLS_PER_SLOT)
     return NULL;
@@ -1000,18 +740,18 @@ static uci_on_pusch_bit_type_t *nr_data_control_mapping(const NR_UE_ULSCH_t *uls
   uint32_t m_ulsch_initial[NR_SYMBOLS_PER_SLOT] = {0};
   uint32_t m_uci_current[NR_SYMBOLS_PER_SLOT] = {0}; // This holds RE counts, not bit counts
 
-  if (initialize_mapping_resources(ulsch_ue, m_ulsch_initial, m_uci_current) != 0) {
+  if (initialize_mapping_resources(pusch_pdu, ptrs_info, m_ulsch_initial, m_uci_current) != 0) {
     LOG_E(PHY, "Failed to initialize mapping resources\n");
     return NULL;
   }
 
   int first_non_dmrs_sym = 0;
   int first_symb_after_dmrs = 0;
-  get_first_uci_symbol(pusch_pdu->start_symbol_index,
-                       pusch_pdu->nr_of_symbols,
-                       pusch_pdu->ul_dmrs_symb_pos,
-                       &first_non_dmrs_sym,
-                       &first_symb_after_dmrs);
+  get_dmrs_uci_symbol_info(pusch_pdu->start_symbol_index,
+                           pusch_pdu->nr_of_symbols,
+                           pusch_pdu->ul_dmrs_symb_pos,
+                           &first_non_dmrs_sym,
+                           &first_symb_after_dmrs);
 
   memset(template, 0, codeword_len * sizeof(uci_on_pusch_bit_type_t));
 
@@ -1111,15 +851,15 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
 
   unsigned int K_ptrs = 0, k_RE_ref = 0;
   uint32_t unav_res = 0;
-  ulsch_ue->ptrs_symbols = 0;
+  nr_ptrs_info_t ptrs_info = {0};
   if (pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) {
     K_ptrs = pusch_pdu->pusch_ptrs.ptrs_freq_density;
     k_RE_ref = pusch_pdu->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset;
     uint8_t L_ptrs = 1 << pusch_pdu->pusch_ptrs.ptrs_time_density;
-    set_ptrs_symb_idx(&ulsch_ue->ptrs_symbols, number_of_symbols, start_symbol, L_ptrs, ul_dmrs_symb_pos);
-    ulsch_ue->n_ptrs = (nb_rb + K_ptrs - 1) / K_ptrs;
-    int ptrsSymbPerSlot = get_ptrs_symbols_in_slot(ulsch_ue->ptrs_symbols, start_symbol, number_of_symbols);
-    unav_res = ulsch_ue->n_ptrs * ptrsSymbPerSlot;
+    ptrs_info.ptrs_symbols = get_ptrs_symb_idx(number_of_symbols, start_symbol, L_ptrs, ul_dmrs_symb_pos);
+    ptrs_info.n_ptrs = (nb_rb + K_ptrs - 1) / K_ptrs;
+    int ptrsSymbPerSlot = get_ptrs_symbols_in_slot(ptrs_info.ptrs_symbols, start_symbol, number_of_symbols);
+    unav_res = ptrs_info.n_ptrs * ptrsSymbPerSlot;
   }
 
   G[pusch_id] = nr_get_G(nb_rb, number_of_symbols, nb_dmrs_re_per_rb, number_dmrs_symbols, unav_res, mod_order, Nl);
@@ -1144,17 +884,29 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
                     .oob_event_value = 0};
   trace_pdu(&tmp);
 
+#if T_TRACER
+    {
+      // capture Tx Payload via T-Tracer
+      log_ul_payload_tx_bits(frame, slot, &UE->frame_parms, pusch_pdu,
+                             get_num_dmrs(pusch_pdu->ul_dmrs_symb_pos),
+                             get_dmrs_port(0, pusch_pdu->dmrs_ports),
+                             (const uint8_t *)harq_process_ul_ue->payload_AB,
+                             pusch_pdu->pusch_data.tb_size);
+    }
+#endif
+
   /////////////////////////ULSCH coding/////////////////////////
 
   rate_match_info_uci_t rm_info = {0};
-  if(nr_ulsch_pre_encoding(UE, ulsch_ue, frame, slot, G, 1, ULSCH_ids) != 0) {
+  if (nr_ulsch_pre_encoding(harq_process_ul_ue, pusch_pdu->pusch_data.tb_size, pusch_pdu->nrOfLayers, pusch_pdu->ldpcBaseGraph)
+      != 0) {
     LOG_E(PHY, "Error pre-encoding\n");
     return;
   }
 
   bool uci_present = (pusch_pdu->pusch_uci.harq_ack_bit_length != 0) || (pusch_pdu->pusch_uci.csi_payload.p1_bits != 0);
   if (uci_present) {
-    rm_info = calc_rate_match_info_uci(ulsch_ue, harq_process_ul_ue, &G[pusch_id]);
+    rm_info = calc_rate_match_info_uci(pusch_pdu, &ptrs_info, harq_process_ul_ue, &G[pusch_id]);
   }
 
   if (nr_ulsch_encoding(UE, ulsch_ue, frame, slot, G, 1, ULSCH_ids) == -1) {
@@ -1213,30 +965,28 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
                       &b_csi2[0]);
   }
 
+
+  uint8_t pusch_codeword[(G_initial_total_pusch_bits + 31) / 32 * 4];
   if (uci_present) {
-    uint8_t temp_codeword[(G_initial_total_pusch_bits + 7) / 8];
     start_meas_nr_ue_phy(UE, UCI_ON_PUSCH_MAPPING);
-    nr_data_control_mapping(ulsch_ue,
+    nr_data_control_mapping(pusch_pdu,
+                            &ptrs_info,
                             template_buffer,
                             G[pusch_id],
                             &rm_info,
-                            temp_codeword,
+                            pusch_codeword,
                             G_initial_total_pusch_bits,
                             harq_process_ul_ue->f,
                             b_ack,
                             b_csi1,
                             b_csi2);
     stop_meas_nr_ue_phy(UE, UCI_ON_PUSCH_MAPPING);
-    memcpy(harq_process_ul_ue->f, temp_codeword, (G_initial_total_pusch_bits + 7) / 8);
     uci_mapping_template = template_buffer;
-  }
+  } else
+    memcpy(pusch_codeword, harq_process_ul_ue->f, (G_initial_total_pusch_bits + 7) / 8);
 
   uint16_t start_rb = pusch_pdu->rb_start;
-  uint16_t start_sc = frame_parms->first_carrier_offset + (start_rb + pusch_pdu->bwp_start) * NR_NB_SC_PER_RB;
-
-  if (start_sc >= frame_parms->ofdm_symbol_size)
-    start_sc -= frame_parms->ofdm_symbol_size;
-
+  const int start_sc = (start_rb + pusch_pdu->bwp_start) * NR_NB_SC_PER_RB;
   ulsch_ue->Nid_cell = frame_parms->Nid_cell;
 
   LOG_D(PHY,
@@ -1277,7 +1027,7 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
   uint32_t scrambled_output[scrambled_output_len_u32];
   memset(scrambled_output, 0, sizeof(scrambled_output));
 
-  nr_pusch_codeword_scrambling(harq_process_ul_ue->f,
+  nr_pusch_codeword_scrambling(pusch_codeword,
                                available_bits,
                                pusch_pdu->data_scrambling_id,
                                pusch_pdu->pusch_uci.harq_ack_bit_length,
@@ -1401,7 +1151,6 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
     nr_phy_pxsch_params_t params = {.rnti = rnti,
                                     .K_ptrs = K_ptrs,
                                     .k_RE_ref = k_RE_ref,
-                                    .first_sc_offset = frame_parms->first_carrier_offset,
                                     .fft_size = frame_parms->ofdm_symbol_size,
                                     .num_rb_max = frame_parms->N_RB_UL,
                                     .symbols_per_slot = frame_parms->symbols_per_slot,
@@ -1411,7 +1160,7 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
                                     .Wt = Wt,
                                     .Wf = Wf,
                                     .dmrs_symb_pos = ul_dmrs_symb_pos,
-                                    .ptrs_symb_pos = ulsch_ue->ptrs_symbols,
+                                    .ptrs_symb_pos = ptrs_info.ptrs_symbols,
                                     .pdu_bit_map = pusch_pdu->pdu_bit_map,
                                     .transform_precoding = pusch_pdu->transform_precoding,
                                     .bwp_start = pusch_pdu->bwp_start,
@@ -1438,39 +1187,19 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
   // The Precoding matrix:
   for (int ap = 0; ap < frame_parms->nb_antennas_tx; ap++) {
     for (int l = start_symbol; l < start_symbol + number_of_symbols; l++) {
-      uint16_t k = start_sc;
+      int k = start_sc;
 
       for (int rb = 0; rb < nb_rb; rb++) {
         // get pmi info
         uint8_t pmi = pusch_pdu->Tpmi;
 
         if (pmi == 0) { // unitary Precoding
-          if (k + NR_NB_SC_PER_RB <= frame_parms->ofdm_symbol_size) { // RB does not cross DC
-            if (ap < pusch_pdu->nrOfLayers)
-              memcpy(&txdataF[ap][l * frame_parms->ofdm_symbol_size + k],
-                     &tx_precoding[ap][l * frame_parms->ofdm_symbol_size + k],
-                     NR_NB_SC_PER_RB * sizeof(c16_t));
-            else
-              memset(&txdataF[ap][l * frame_parms->ofdm_symbol_size + k], 0, NR_NB_SC_PER_RB * sizeof(int32_t));
-          } else { // RB does cross DC
-            int neg_length = frame_parms->ofdm_symbol_size - k;
-            int pos_length = NR_NB_SC_PER_RB - neg_length;
-            if (ap < pusch_pdu->nrOfLayers) {
-              memcpy(&txdataF[ap][l * frame_parms->ofdm_symbol_size + k],
-                     &tx_precoding[ap][l * frame_parms->ofdm_symbol_size + k],
-                     neg_length * sizeof(c16_t));
-              memcpy(&txdataF[ap][l * frame_parms->ofdm_symbol_size],
-                     &tx_precoding[ap][l * frame_parms->ofdm_symbol_size],
-                     pos_length * sizeof(int32_t));
-            } else {
-              memset(&txdataF[ap][l * frame_parms->ofdm_symbol_size + k], 0, neg_length * sizeof(int32_t));
-              memset(&txdataF[ap][l * frame_parms->ofdm_symbol_size], 0, pos_length * sizeof(int32_t));
-            }
-          }
+          const int re_offset = l * frame_parms->ofdm_symbol_size + k;
+          if (ap < pusch_pdu->nrOfLayers)
+            memcpy(&txdataF[ap][re_offset], &tx_precoding[ap][re_offset], NR_NB_SC_PER_RB * sizeof(c16_t));
+          else
+            memset(&txdataF[ap][re_offset], 0, NR_NB_SC_PER_RB * sizeof(c16_t));
           k += NR_NB_SC_PER_RB;
-          if (k >= frame_parms->ofdm_symbol_size) {
-            k -= frame_parms->ofdm_symbol_size;
-          }
         } else {
           // get the precoding matrix weights:
           const char *W_prec;
@@ -1503,9 +1232,7 @@ void nr_ue_ulsch_procedures(PHY_VARS_NR_UE *UE,
           for (int i = 0; i < NR_NB_SC_PER_RB; i++) {
             int32_t re_offset = l * frame_parms->ofdm_symbol_size + k;
             txdataF[ap][re_offset] = nr_layer_precoder(slot_sz, tx_precoding, W_prec, pusch_pdu->nrOfLayers, re_offset);
-            if (++k >= frame_parms->ofdm_symbol_size) {
-              k -= frame_parms->ofdm_symbol_size;
-            }
+            k++;
           }
         }
       } // RB loop
@@ -1524,22 +1251,19 @@ void nr_tx_rotation_and_ofdm_mod(const uint8_t slot,
                                  bool was_symbol_used[NR_SYMBOLS_PER_SLOT],
                                  bool no_phase_pre_comp)
 {
-  int N_RB = (linktype == link_type_sl) ? frame_parms->N_RB_SL : frame_parms->N_RB_UL;
+  const int N_RB = (linktype == link_type_sl) ? frame_parms->N_RB_SL : frame_parms->N_RB_UL;
 
-  if (!no_phase_pre_comp) {
-    for (int i = 0; i < frame_parms->symbols_per_slot; i++) {
-      if (was_symbol_used[i] == false)
-        continue;
-      for (int ap = 0; ap < n_antenna_ports; ap++) {
-        apply_nr_rotation_TX(frame_parms,
-                             txdataF[ap],
-                             false,
-                             frame_parms->symbol_rotation[linktype],
-                             slot,
-                             N_RB,
-                             i,
-                             1);
-      }
+  for (int i = 0; i < frame_parms->symbols_per_slot; i++) {
+    if (was_symbol_used[i] == false)
+      continue;
+    for (int ap = 0; ap < n_antenna_ports; ap++) {
+      // Phase compensation
+      if (!no_phase_pre_comp)
+        apply_nr_rotation_TX(frame_parms, txdataF[ap], frame_parms->symbol_rotation[linktype], slot, N_RB, i, 1);
+      // Inverse FFT shift: L1 fills txdataF FFT shifted, the IDFT needs the native FFT layout
+      fftshift_inverse_inplace(txdataF[ap] + i * frame_parms->ofdm_symbol_size,
+                               N_RB * NR_NB_SC_PER_RB,
+                               frame_parms->ofdm_symbol_size);
     }
   }
 

@@ -3,10 +3,9 @@
  */
 
 #include "nr_channel_compensation.h"
-#include "bits.h"
-#include <complex.h>
 #include "PHY/sse_intrin.h"
 #include "PHY/impl_defs_top.h"
+#include <simde/x86/avx2.h>
 #ifdef __aarch64__
 #define USE_128BIT
 #endif
@@ -47,6 +46,24 @@ static inline void rvv_conj_mult(vint16m1_t ar,
   *im16 = __riscv_vnclip_wx_i16m1(__riscv_vsra_vx_i32m2(im, (size_t)shift, vl), 0, __RISCV_VXRM_RDN, vl);
 }
 
+/* (re,im) = a * b >> shift, saturated to int16 (mirrors oai_mm256_cpx_mult) */
+static inline void rvv_cpx_mult(vint16m1_t ar,
+                                vint16m1_t ai,
+                                vint16m1_t br,
+                                vint16m1_t bi,
+                                int shift,
+                                size_t vl,
+                                vint16m1_t *re16,
+                                vint16m1_t *im16)
+{
+  vint32m2_t re = __riscv_vwmul_vv_i32m2(ar, br, vl);
+  re = __riscv_vsub_vv_i32m2(re, __riscv_vwmul_vv_i32m2(ai, bi, vl), vl);
+  vint32m2_t im = __riscv_vwmul_vv_i32m2(ar, bi, vl);
+  im = __riscv_vadd_vv_i32m2(im, __riscv_vwmul_vv_i32m2(ai, br, vl), vl);
+  *re16 = __riscv_vnclip_wx_i16m1(__riscv_vsra_vx_i32m2(re, (size_t)shift, vl), 0, __RISCV_VXRM_RDN, vl);
+  *im16 = __riscv_vnclip_wx_i16m1(__riscv_vsra_vx_i32m2(im, (size_t)shift, vl), 0, __RISCV_VXRM_RDN, vl);
+}
+
 /* mulhrs(sat16(|a|^2 >> shift), amp) -- both output lanes get this value */
 static inline vint16m1_t rvv_chmag(vint16m1_t ar, vint16m1_t ai, int16_t amp, int shift, size_t vl)
 {
@@ -69,6 +86,7 @@ void nr_channel_compensation(uint32_t buffer_length,
                              c16_t ch_magc[nb_layers][pdsch_buf_size_max],
                              c16_t **rxComp,
                              c16_t (*rho)[nb_layers][pdsch_buf_size_max],
+                             c16_t cpe,
                              int mod_order,
                              uint32_t symbol,
                              uint32_t output_shift)
@@ -101,7 +119,9 @@ void nr_channel_compensation(uint32_t buffer_length,
         vint16m1x2_t sc = RVV_LD2(&chF[k], vl), sx = RVV_LD2(&rxF[k], vl);
         vint16m1_t cr = RVV_RE(sc), ci = RVV_IM(sc);
         vint16m1_t re, im;
-        rvv_conj_mult(cr, ci, RVV_RE(sx), RVV_IM(sx), shift, vl, &re, &im);
+        vint16m1_t crc, cic;
+        rvv_cpx_mult(cr, ci, __riscv_vmv_v_x_i16m1(cpe.r, vl), __riscv_vmv_v_x_i16m1(cpe.i, vl), 15, vl, &crc, &cic);
+        rvv_conj_mult(crc, cic, RVV_RE(sx), RVV_IM(sx), shift, vl, &re, &im);
         rvv_store_c16(&rxComp_l[k], re, im, vl);
         if (mod_order > 2) {
           vint16m1_t m = rvv_chmag(cr, ci, ampa, shift, vl);
@@ -142,7 +162,9 @@ void nr_channel_compensation(uint32_t buffer_length,
         vint16m1x2_t sc = RVV_LD2(&chF[k], vl), sx = RVV_LD2(&rxF[k], vl);
         vint16m1_t cr = RVV_RE(sc), ci = RVV_IM(sc);
         vint16m1_t re, im;
-        rvv_conj_mult(cr, ci, RVV_RE(sx), RVV_IM(sx), shift, vl, &re, &im);
+        vint16m1_t crc, cic;
+        rvv_cpx_mult(cr, ci, __riscv_vmv_v_x_i16m1(cpe.r, vl), __riscv_vmv_v_x_i16m1(cpe.i, vl), 15, vl, &crc, &cic);
+        rvv_conj_mult(crc, cic, RVV_RE(sx), RVV_IM(sx), shift, vl, &re, &im);
         vint16m1x2_t oc = RVV_LD2(&rxComp_l[k], vl); // add_epi16 (wrapping) accumulate
         re = __riscv_vadd_vv_i16m1(RVV_RE(oc), re, vl);
         im = __riscv_vadd_vv_i16m1(RVV_IM(oc), im, vl);
@@ -195,10 +217,12 @@ void nr_channel_compensation(uint32_t buffer_length,
                              c16_t ch_magc[nb_layers][pdsch_buf_size_max],
                              c16_t **rxComp,
                              c16_t (*rho)[nb_layers][pdsch_buf_size_max],
+                             c16_t cpe,
                              int mod_order,
                              uint32_t symbol,
                              uint32_t output_shift)
 {
+#ifndef USE_128BIT
   simde__m256i QAM_ampa_256 = simde_mm256_setzero_si256();
   simde__m256i QAM_ampb_256 = simde_mm256_setzero_si256();
   simde__m256i QAM_ampc_256 = simde_mm256_setzero_si256();
@@ -214,6 +238,22 @@ void nr_channel_compensation(uint32_t buffer_length,
     QAM_ampc_256 = simde_mm256_set1_epi16(QAM256_n3);
   }
 
+  const simde__m256i cpe256 = simde_mm256_set_epi16(cpe.i,
+                                                    cpe.r,
+                                                    cpe.i,
+                                                    cpe.r,
+                                                    cpe.i,
+                                                    cpe.r,
+                                                    cpe.i,
+                                                    cpe.r,
+                                                    cpe.i,
+                                                    cpe.r,
+                                                    cpe.i,
+                                                    cpe.r,
+                                                    cpe.i,
+                                                    cpe.r,
+                                                    cpe.i,
+                                                    cpe.r);
   for (int aatx = 0; aatx < nb_layers; aatx++) {
     simde__m256i *rxComp_256 = (simde__m256i *)&rxComp[aatx][symbol * buffer_length];
     simde__m256i *ch_maga_256 = (simde__m256i *)ch_maga[aatx];
@@ -226,7 +266,8 @@ void nr_channel_compensation(uint32_t buffer_length,
       simde__m256i *chF_256 = (simde__m256i *)chFext[aatx][0];
 
       for (uint32_t i = 0; i < buffer_length >> 3; i++) {
-        rxComp_256[i] = oai_mm256_cpx_mult_conj(chF_256[i], rxF_256[i], output_shift);
+        const simde__m256i chF_cpe256 = oai_mm256_cpx_mult(chF_256[i], cpe256, 15);
+        rxComp_256[i] = oai_mm256_cpx_mult_conj(chF_cpe256, rxF_256[i], output_shift);
 
         if (mod_order > 2) {
           simde__m256i mag = oai_mm256_smadd(chF_256[i], chF_256[i], output_shift);
@@ -258,7 +299,8 @@ void nr_channel_compensation(uint32_t buffer_length,
       simde__m256i *chF_256 = (simde__m256i *)chFext[aatx][aarx];
 
       for (uint32_t i = 0; i < buffer_length >> 3; i++) {
-        simde__m256i comp = oai_mm256_cpx_mult_conj(chF_256[i], rxF_256[i], output_shift);
+        const simde__m256i chF_cpe256 = oai_mm256_cpx_mult(chF_256[i], cpe256, 15);
+        const simde__m256i comp = oai_mm256_cpx_mult_conj(chF_cpe256, rxF_256[i], output_shift);
         rxComp_256[i] = simde_mm256_add_epi16(rxComp_256[i], comp);
 
         if (mod_order > 2) {
@@ -285,6 +327,97 @@ void nr_channel_compensation(uint32_t buffer_length,
       }
     }
   }
+#else
+  simde__m128i QAM_ampa_128 = simde_mm_setzero_si128();
+  simde__m128i QAM_ampb_128 = simde_mm_setzero_si128();
+  simde__m128i QAM_ampc_128 = simde_mm_setzero_si128();
+
+  if (mod_order == 4) {
+    QAM_ampa_128 = simde_mm_set1_epi16(QAM16_n1);
+  } else if (mod_order == 6) {
+    QAM_ampa_128 = simde_mm_set1_epi16(QAM64_n1);
+    QAM_ampb_128 = simde_mm_set1_epi16(QAM64_n2);
+  } else if (mod_order == 8) {
+    QAM_ampa_128 = simde_mm_set1_epi16(QAM256_n1);
+    QAM_ampb_128 = simde_mm_set1_epi16(QAM256_n2);
+    QAM_ampc_128 = simde_mm_set1_epi16(QAM256_n3);
+  }
+
+  const simde__m128i cpe128 = simde_mm_set_epi16(cpe.i, cpe.r, cpe.i, cpe.r, cpe.i, cpe.r, cpe.i, cpe.r);
+  for (int aatx = 0; aatx < nb_layers; aatx++) {
+    simde__m128i *rxComp_128 = (simde__m128i *)&rxComp[aatx][symbol * buffer_length];
+    simde__m128i *ch_maga_128 = (simde__m128i *)ch_maga[aatx];
+    simde__m128i *ch_magb_128 = (simde__m128i *)ch_magb[aatx];
+    simde__m128i *ch_magc_128 = (simde__m128i *)ch_magc[aatx];
+
+    // First Rx antenna: direct store — eliminates need to pre memset the output buffers
+    {
+      simde__m128i *rxF_128 = (simde__m128i *)rxFext[0];
+      simde__m128i *chF_128 = (simde__m128i *)chFext[aatx][0];
+
+      for (uint32_t i = 0; i < buffer_length >> 2; i++) {
+        const simde__m128i chF_cpe128 = oai_mm_cpx_mult(chF_128[i], cpe128, 15);
+        rxComp_128[i] = oai_mm_cpx_mult_conj(chF_cpe128, rxF_128[i], output_shift);
+
+        if (mod_order > 2) {
+          simde__m128i mag = oai_mm_smadd(chF_128[i], chF_128[i], output_shift);
+          mag = simde_mm_packs_epi32(mag, mag);
+          mag = simde_mm_unpacklo_epi16(mag, mag);
+          ch_maga_128[i] = simde_mm_mulhrs_epi16(mag, QAM_ampa_128);
+
+          if (mod_order > 4)
+            ch_magb_128[i] = simde_mm_mulhrs_epi16(mag, QAM_ampb_128);
+
+          if (mod_order > 6)
+            ch_magc_128[i] = simde_mm_mulhrs_epi16(mag, QAM_ampc_128);
+        }
+      }
+
+      if (rho) {
+        for (int atx = 0; atx < nb_layers; atx++) {
+          simde__m128i *rho_128 = (simde__m128i *)rho[aatx][atx];
+          simde__m128i *chF2_128 = (simde__m128i *)chFext[atx][0];
+          for (uint32_t i = 0; i < buffer_length >> 2; i++)
+            rho_128[i] = oai_mm_cpx_mult_conj(chF_128[i], chF2_128[i], output_shift);
+        }
+      }
+    }
+
+    // Remaining Rx antennas: accumulate (MRC)
+    for (int aarx = 1; aarx < nb_rx_ant; aarx++) {
+      simde__m128i *rxF_128 = (simde__m128i *)rxFext[aarx];
+      simde__m128i *chF_128 = (simde__m128i *)chFext[aatx][aarx];
+
+      for (uint32_t i = 0; i < buffer_length >> 2; i++) {
+        const simde__m128i chF_cpe128 = oai_mm_cpx_mult(chF_128[i], cpe128, 15);
+        simde__m128i comp = oai_mm_cpx_mult_conj(chF_cpe128, rxF_128[i], output_shift);
+        rxComp_128[i] = simde_mm_add_epi16(rxComp_128[i], comp);
+
+        if (mod_order > 2) {
+          simde__m128i mag = oai_mm_smadd(chF_128[i], chF_128[i], output_shift);
+          mag = simde_mm_packs_epi32(mag, mag);
+          mag = simde_mm_unpacklo_epi16(mag, mag);
+          ch_maga_128[i] = simde_mm_add_epi16(ch_maga_128[i], simde_mm_mulhrs_epi16(mag, QAM_ampa_128));
+
+          if (mod_order > 4)
+            ch_magb_128[i] = simde_mm_add_epi16(ch_magb_128[i], simde_mm_mulhrs_epi16(mag, QAM_ampb_128));
+
+          if (mod_order > 6)
+            ch_magc_128[i] = simde_mm_add_epi16(ch_magc_128[i], simde_mm_mulhrs_epi16(mag, QAM_ampc_128));
+        }
+      }
+
+      if (rho) {
+        for (int atx = 0; atx < nb_layers; atx++) {
+          simde__m128i *rho_128 = (simde__m128i *)rho[aatx][atx];
+          simde__m128i *chF2_128 = (simde__m128i *)chFext[atx][aarx];
+          for (uint32_t i = 0; i < buffer_length >> 2; i++)
+            rho_128[i] = simde_mm_adds_epi16(rho_128[i], oai_mm_cpx_mult_conj(chF_128[i], chF2_128[i], output_shift));
+        }
+      }
+    }
+  }
+#endif
 }
 
 #endif /* __riscv && __riscv_vector */

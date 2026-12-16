@@ -4,6 +4,7 @@
 
 #include "PHY/defs_gNB.h"
 #include "PHY/phy_extern.h"
+#include "nfapi_nr_interface_scf.h"
 #include "nr_transport_proto.h"
 #include "PHY/NR_TRANSPORT/nr_sch_dmrs.h"
 #include "PHY/NR_REFSIG/dmrs_nr.h"
@@ -11,7 +12,12 @@
 #include "PHY/NR_ESTIMATION/nr_ul_estimation.h"
 #include "PHY/defs_nr_common.h"
 #include "PHY/nr_phy_common/inc/nr_phy_common.h"
+#include "nr_channel_compensation.h"
+#include "nr_compute_llr.h"
+#include "nr_layer_demapping.h"
 #include "common/utils/nr/nr_common.h"
+#include "platform_types.h"
+#include "utils.h"
 #include <openair1/PHY/TOOLS/phy_scope_interface.h>
 #include "PHY/sse_intrin.h"
 #if defined(__riscv) && defined(__riscv_vector)
@@ -30,67 +36,6 @@ static void copy_c16_data_to_slot_memory(c16_t *src, c16_t *dst_slot, int nb_re_
 }
 #endif
 
-#if defined(__aarch64__) || defined(__riscv)
-
-void nr_idft(int32_t *z, uint32_t Msc_PUSCH)
-{
-  simde__m128i idft_in128[1][3240];
-  simde__m128i idft_out128[1][3240];
-  simde__m128i norm128;
-
-  int16_t *idft_in0 = (int16_t *)idft_in128[0];
-  int16_t *idft_out0 = (int16_t *)idft_out128[0];
-
-  int i;
-  int ip;
-
-  LOG_T(PHY, "Doing nr_idft for Msc_PUSCH %d\n", Msc_PUSCH);
-
-  if ((Msc_PUSCH % 1536) > 0) {
-    /* Conjugate input. */
-    for (i = 0; i < (Msc_PUSCH >> 2); i++) {
-      ((simde__m128i *)z)[i] = oai_mm_conj(((simde__m128i *)z)[i]);
-    }
-
-    /* Pack input into lane zero of the legacy four-lane layout. */
-    for (i = 0, ip = 0; i < Msc_PUSCH; i++, ip += 4) {
-      ((uint32_t *)idft_in0)[ip] = z[i];
-    }
-  }
-
-  const dft_size_idx_t dftsize = get_dft(Msc_PUSCH);
-
-  switch (Msc_PUSCH) {
-    case 12:
-      dft(dftsize, idft_in0, idft_out0, 0);
-
-      norm128 = simde_mm_set1_epi16(9459);
-
-      for (i = 0; i < 12; i++) {
-        ((simde__m128i *)idft_out0)[i] = simde_mm_slli_epi16(simde_mm_mulhi_epi16(((simde__m128i *)idft_out0)[i], norm128), 1);
-      }
-      break;
-
-    default:
-      dft(dftsize, idft_in0, idft_out0, 1);
-      break;
-  }
-
-  if ((Msc_PUSCH % 1536) > 0) {
-    /* Extract lane zero. */
-    for (i = 0, ip = 0; i < Msc_PUSCH; i++, ip += 4) {
-      z[i] = ((uint32_t *)idft_out0)[ip];
-    }
-
-    /* Conjugate output. */
-    for (i = 0; i < (Msc_PUSCH >> 2); i++) {
-      ((simde__m128i *)z)[i] = oai_mm_conj(((simde__m128i *)z)[i]);
-    }
-  }
-}
-
-#else
-
 void nr_idft(int32_t *z, uint32_t Msc_PUSCH)
 {
   const dft_size_idx_t dftsize = get_dft(Msc_PUSCH);
@@ -108,17 +53,16 @@ void nr_idft(int32_t *z, uint32_t Msc_PUSCH)
   memcpy(z, idft_output, bytes);
 }
 
-#endif
-
-static void nr_ulsch_extract_rbs(c16_t* const rxdataF,
-                                 c16_t* const chF,
+static void nr_ulsch_extract_rbs(c16_t *const rxF,
+                                 c16_t *const chF,
                                  c16_t *rxFext,
                                  c16_t *chFext,
-                                 int rxoffset,
                                  int choffset,
                                  int is_dmrs_symbol,
                                  const nfapi_nr_pusch_pdu_t *pusch_pdu,
-                                 NR_DL_FRAME_PARMS *frame_parms)
+                                 NR_DL_FRAME_PARMS *frame_parms,
+                                 uint16_t rnti,
+                                 bool is_ptrs)
 {
   uint8_t delta = 0;
   if (is_dmrs_symbol) {
@@ -130,94 +74,82 @@ static void nr_ulsch_extract_rbs(c16_t* const rxdataF,
     int first_port = get_dmrs_port(0, pusch_pdu->dmrs_ports);
     delta = get_delta(first_port, pusch_pdu->dmrs_config_type);
   }
-  int start_re = (frame_parms->first_carrier_offset + (pusch_pdu->rb_start + pusch_pdu->bwp_start) * NR_NB_SC_PER_RB)%frame_parms->ofdm_symbol_size;
+  int start_re = (pusch_pdu->rb_start + pusch_pdu->bwp_start) * NR_NB_SC_PER_RB;
   int nb_re_pusch = NR_NB_SC_PER_RB * pusch_pdu->rb_size;
-  c16_t *rxF = &rxdataF[rxoffset];
   c16_t *rxF_ext = &rxFext[0];
   c16_t *ul_ch0 = &chF[choffset];
   c16_t *ul_ch0_ext = &chFext[0];
 
-  if (is_dmrs_symbol == 0) {
-    if (start_re + nb_re_pusch <= frame_parms->ofdm_symbol_size)
-      memcpy(rxF_ext, &rxF[start_re], nb_re_pusch * sizeof(c16_t));
-    else {
-      int neg_length = frame_parms->ofdm_symbol_size - start_re;
-      int pos_length = nb_re_pusch - neg_length;
-      memcpy(rxF_ext, &rxF[start_re], neg_length * sizeof(c16_t));
-      memcpy(&rxF_ext[neg_length], rxF, pos_length * sizeof(c16_t));
+  if (is_ptrs) {
+    const uint k_ptrs = pusch_pdu->pusch_ptrs.ptrs_freq_density;
+    const uint k_rb_ref = get_ptrs_k_RB(pusch_pdu->rb_size, k_ptrs, rnti);
+    const uint k_re_ref = pusch_pdu->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset;
+    uint k = start_re;
+    uint ch_idx = 0;
+    for (uint rb = 0; rb < pusch_pdu->rb_size; rb++) {
+      // RB doesn't have PTRS.
+      if ((rb - k_rb_ref) % k_ptrs) {
+        memcpy(rxF_ext, rxF + k, sizeof(c16_t) * NR_NB_SC_PER_RB);
+        rxF_ext += NR_NB_SC_PER_RB;
+        memcpy(ul_ch0_ext, ul_ch0 + ch_idx, sizeof(c16_t) * NR_NB_SC_PER_RB);
+        ul_ch0_ext += NR_NB_SC_PER_RB;
+        // RB has PTRS.
+      } else {
+        // before PTRS RE
+        const uint num_pre_ptrs = k_re_ref;
+        const size_t pre_sz = sizeof(c16_t) * num_pre_ptrs;
+        memcpy(rxF_ext, rxF + k, pre_sz);
+        memcpy(ul_ch0_ext, ul_ch0 + ch_idx, pre_sz);
+        // after PTRS RE
+        const uint num_post_ptrs = NR_NB_SC_PER_RB - k_re_ref - 1;
+        const size_t post_sz = sizeof(c16_t) * num_post_ptrs;
+        memcpy(rxF_ext + num_pre_ptrs, rxF + k + k_re_ref + 1, post_sz);
+        memcpy(ul_ch0_ext + num_pre_ptrs, ul_ch0 + ch_idx + k_re_ref + 1, post_sz);
+        rxF_ext += NR_NB_SC_PER_RB - 1;
+        ul_ch0_ext += NR_NB_SC_PER_RB - 1;
+      }
+      ch_idx += NR_NB_SC_PER_RB;
+      k += NR_NB_SC_PER_RB;
     }
+  } else if (is_dmrs_symbol == 0) {
+    memcpy(rxF_ext, &rxF[start_re], nb_re_pusch * sizeof(c16_t));
     memcpy(ul_ch0_ext, ul_ch0, nb_re_pusch * sizeof(c16_t));
-  }
-  else if (pusch_pdu->dmrs_config_type == pusch_dmrs_type1) { // 6 REs / PRB
+  } else if (pusch_pdu->dmrs_config_type == pusch_dmrs_type1) { // 6 REs / PRB
     AssertFatal(delta == 0 || delta == 1, "Illegal delta %d\n",delta);
     c16_t *rxF32 = &rxF[start_re];
-    if (start_re + nb_re_pusch < frame_parms->ofdm_symbol_size) {
-      for (int idx = 1 - delta; idx < nb_re_pusch; idx += 2) {
-        *rxF_ext++ = rxF32[idx];
-        *ul_ch0_ext++ = ul_ch0[idx];
-      }
+    for (int idx = 1 - delta; idx < nb_re_pusch; idx += 2) {
+      *rxF_ext++ = rxF32[idx];
+      *ul_ch0_ext++ = ul_ch0[idx];
     }
-    else { // handle the two pieces around DC
-      int neg_length = frame_parms->ofdm_symbol_size - start_re;
-      int pos_length = nb_re_pusch - neg_length;
-      int idx, idx2;
-      for (idx = 1 - delta; idx < neg_length; idx += 2) {
-        *rxF_ext++ = rxF32[idx];
-        *ul_ch0_ext++= ul_ch0[idx];
-      }
-      rxF32 = rxF;
-      idx2 = idx;
-      for (idx = 1 - delta; idx < pos_length; idx += 2, idx2 += 2) {
-        *rxF_ext++ = rxF32[idx];
-        *ul_ch0_ext++ = ul_ch0[idx2];
-      }
-    }
-  }
-  else if (pusch_pdu->dmrs_config_type == pusch_dmrs_type2) { // 8 REs / PRB
+  } else if (pusch_pdu->dmrs_config_type == pusch_dmrs_type2) { // 8 REs / PRB
     AssertFatal(delta==0||delta==2||delta==4,"Illegal delta %d\n",delta);
-    if (start_re + nb_re_pusch < frame_parms->ofdm_symbol_size) {
-      for (int idx = 0; idx < nb_re_pusch; idx ++) {
-        if (idx % 6 == 2 * delta || idx % 6 == 2 * delta + 1)
-          continue;
-        *rxF_ext++ = rxF[idx];
-        *ul_ch0_ext++ = ul_ch0[idx];
-      }
-    }
-    else {
-      int neg_length = frame_parms->ofdm_symbol_size - start_re;
-      int pos_length = nb_re_pusch - neg_length;
-      c16_t *rxF64 = &rxF[start_re];
-      int idx, idx2;
-      for (idx = 0; idx < neg_length; idx ++) {
-        if (idx % 6 == 2 * delta || idx % 6 == 2 * delta + 1)
-          continue;
-        *rxF_ext++ = rxF64[idx];
-        *ul_ch0_ext++ = ul_ch0[idx];
-      }
-      rxF64 = rxF;
-      idx2 = idx;
-      for (idx = 0; idx < pos_length; idx++, idx2++) {
-        if (idx % 6 == 2 * delta || idx % 6 == 2 * delta + 1)
-          continue;
-        *rxF_ext++ = rxF64[idx];
-        *ul_ch0_ext++ = ul_ch0[idx2];
-      }
+    c16_t *rxF32 = &rxF[start_re];
+    for (int idx = 0; idx < nb_re_pusch; idx++) {
+      if (idx % 6 == 2 * delta || idx % 6 == 2 * delta + 1)
+        continue;
+      *rxF_ext++ = rxF32[idx];
+      *ul_ch0_ext++ = ul_ch0[idx];
     }
   }
 }
 
-static int get_nb_re_pusch (NR_DL_FRAME_PARMS *frame_parms, const nfapi_nr_pusch_pdu_t *rel15_ul, int symbol)
+static int get_nb_re_pusch(NR_DL_FRAME_PARMS *frame_parms,
+                           const nfapi_nr_pusch_pdu_t *rel15_ul,
+                           int symbol,
+                           const nr_ptrs_info_t *ptrs_info)
 {
-  uint8_t dmrs_symbol_flag = (rel15_ul->ul_dmrs_symb_pos >> symbol) & 0x01;
-  if (dmrs_symbol_flag == 1) {
+  int re_pusch = rel15_ul->rb_size * NR_NB_SC_PER_RB;
+  if ((rel15_ul->ul_dmrs_symb_pos >> symbol) & 0x01) {
     if (rel15_ul->dmrs_config_type == 0) {
       // if no data in dmrs cdm group is 1 only even REs have no data
       // if no data in dmrs cdm group is 2 both odd and even REs have no data
-      return(rel15_ul->rb_size *(12 - (rel15_ul->num_dmrs_cdm_grps_no_data*6)));
-    }
-    else return(rel15_ul->rb_size *(12 - (rel15_ul->num_dmrs_cdm_grps_no_data*4)));
-  } else
-    return (rel15_ul->rb_size * NR_NB_SC_PER_RB);
+      re_pusch -= rel15_ul->rb_size * rel15_ul->num_dmrs_cdm_grps_no_data * 6;
+    } else
+      re_pusch -= rel15_ul->rb_size * rel15_ul->num_dmrs_cdm_grps_no_data * 4;
+  }
+  if (IS_BIT_SET(ptrs_info->ptrs_symbols, symbol))
+    re_pusch -= ptrs_info->n_ptrs;
+  return re_pusch;
 }
 
 static void inner_rx(PHY_VARS_gNB *gNB,
@@ -231,11 +163,10 @@ static void inner_rx(PHY_VARS_gNB *gNB,
                      int symbol,
                      int output_shift,
                      uint32_t nvar,
+                     uint16_t ptrs_symb_pos,
+                     c16_t cpe,
                      c16_t *rxFext_slot,
-                     c16_t *chFext_slot,
-                     time_stats_t *pusch_extr,
-                     time_stats_t *pusch_ch_comp,
-                     time_stats_t *ulsch_llr)
+                     c16_t *chFext_slot)
 {
   int nb_layer = rel15_ul->nrOfLayers;
   int nb_rx_ant = rel15_ul->param_v4.numSpatialStreamIndices;
@@ -256,17 +187,16 @@ static void inner_rx(PHY_VARS_gNB *gNB,
 
   for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
     for (int aatx = 0; aatx < nb_layer; aatx++) {
-      start_meas(pusch_extr);
-      nr_ulsch_extract_rbs(rxF[aarx],
+      nr_ulsch_extract_rbs(rxF[aarx] + soffset + symbol * frame_parms->ofdm_symbol_size,
                            (c16_t *)pusch_vars->ul_ch_estimates[aatx * nb_rx_ant + aarx],
                            rxFext[aarx],
                            chFext[aatx][aarx],
-                           soffset+(symbol * frame_parms->ofdm_symbol_size),
                            dmrs_symbol * frame_parms->ofdm_symbol_size,
-                           dmrs_symbol_flag, 
+                           dmrs_symbol_flag,
                            rel15_ul,
-                           frame_parms);
-      stop_meas(pusch_extr);
+                           frame_parms,
+                           rel15_ul->rnti,
+                           IS_BIT_SET(ptrs_symb_pos, symbol));
 #if T_TRACER
       // Data Recording application supports only 1 layer and 1 Tx antenna, so only record the first layer and first Tx antenna
       if (aatx == 0 && aarx == 0) {
@@ -404,7 +334,6 @@ static void inner_rx(PHY_VARS_gNB *gNB,
       }
     }
   }
-  start_meas(pusch_ch_comp);
   c16_t rho[nb_layer][nb_layer][buffer_length] __attribute__((aligned(64)));
   c16_t rxF_ch_maga[nb_layer][buffer_length] __attribute__((aligned(64)));
   c16_t rxF_ch_magb[nb_layer][buffer_length] __attribute__((aligned(64)));
@@ -425,10 +354,10 @@ static void inner_rx(PHY_VARS_gNB *gNB,
                           rxF_ch_magc,
                           pusch_vars->rxdataF_comp,
                           (nb_layer > 1) ? rho : NULL,
+                          cpe,
                           rel15_ul->qam_mod_order,
                           symbol,
                           output_shift);
-  stop_meas(pusch_ch_comp);
 
 
   if (nb_layer == 1 && rel15_ul->transform_precoding == transformPrecoder_enabled && rel15_ul->qam_mod_order <= 6) {
@@ -442,17 +371,6 @@ static void inner_rx(PHY_VARS_gNB *gNB,
                            rel15_ul->qam_mod_order);
     nr_idft((int32_t *)&pusch_vars->rxdataF_comp[0][symbol * buffer_length], pusch_vars->ul_valid_re_per_slot[symbol]);
   }
-  /* PTRS processing for multiple antenna ports is broken because the following
-  function estimates phase offset from and applies compensation to rxdataF_comp
-  for each antenna port but rxdataF_comp has MRCed data. */
-  /* TODO: Move PTRS phase estimation before immediately after DMRS channels
-  estimation and apply PTRS phase compensation in nr_channel_compensationi() */
-  if (rel15_ul->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) {
-    // rxdataF_comp is MRCed so no point in processing all antenna ports. Fixme.
-    nr_pusch_ptrs_processing(gNB, frame_parms, rel15_ul, pusch_vars, slot, symbol, 1, buffer_length);
-    pusch_vars->ul_valid_re_per_slot[symbol] -= pusch_vars->ptrs_re_per_slot;
-  }
-  start_meas(ulsch_llr);
   if (nb_layer == 2) {
     if (rel15_ul->qam_mod_order <= 6) {
       nr_compute_ML_llr((c16_t *)&pusch_vars->rxdataF_comp[0][symbol * buffer_length],
@@ -486,7 +404,7 @@ static void inner_rx(PHY_VARS_gNB *gNB,
   }
   if (nb_layer != 2 || rel15_ul->qam_mod_order > 6)
     for (int aatx = 0; aatx < nb_layer; aatx++)
-      nr_compute_llr(&pusch_vars->rxdataF_comp[aatx][symbol * buffer_length],
+           nr_compute_llr(&pusch_vars->rxdataF_comp[aatx][symbol * buffer_length],
                      rxF_ch_maga[aatx],
                      rxF_ch_magb[aatx],
                      rxF_ch_magc[aatx],
@@ -494,7 +412,195 @@ static void inner_rx(PHY_VARS_gNB *gNB,
                      pusch_vars->ul_valid_re_per_slot[symbol],
                      symbol,
                      rel15_ul->qam_mod_order);
-  stop_meas(ulsch_llr);
+}
+
+typedef struct {
+  // The "Density" (used to find UCI REs within a symbol)
+  int d_ack[NR_SYMBOLS_PER_SLOT];
+  int d_ack_rvd[NR_SYMBOLS_PER_SLOT];
+  int d_csi1[NR_SYMBOLS_PER_SLOT];
+  int d_csi2[NR_SYMBOLS_PER_SLOT];
+  // The "Starting Gates" (used for thread-safe parallel writes)
+  int ack_offset[NR_SYMBOLS_PER_SLOT];
+  int csi1_offset[NR_SYMBOLS_PER_SLOT];
+  int csi2_offset[NR_SYMBOLS_PER_SLOT];
+  int ulsch_offset[NR_SYMBOLS_PER_SLOT];
+  // Number of resources per symbol
+  uint32_t q_ack[NR_SYMBOLS_PER_SLOT];
+  uint32_t q_ack_rvd[NR_SYMBOLS_PER_SLOT];
+  uint32_t q_csi1[NR_SYMBOLS_PER_SLOT];
+  uint32_t q_csi2[NR_SYMBOLS_PER_SLOT];
+} nr_uci_mapping_t;
+
+/*
+ * Builds, per OFDM symbol, the mapping information the gNB needs to demultiplex
+ * UCI (HARQ-ACK, CSI part 1, CSI part 2) from UL-SCH data on PUSCH.
+ * It mirrors the UE-side multiplexing procedure of TS 38.212 Section 6.2.7.
+ * Mapping rules implemented:
+ *  - ACK: starts at the first non-DMRS symbol after the first DMRS symbol(s).
+ *         If O_ack <= 2, REs are only *reserved* (they stay counted in the data REs, since
+ *         ULSCH/CSI2 can be later punctured by the ACK).
+ *  - CSI1: starts at the first non-DMRS symbol of the PUSCH. It cannot use reserved ACK REs.
+ *  - CSI2: mapped after CSI1 in the REs left over. It can overlap reserved ACK REs (puncturing).
+ *  - Within a symbol, if the remaining REs to place are fewer than the available ones, they
+ *    are spread with spacing d = floor(available / remaining); otherwise all available REs
+ *    are used (d = 1).
+ */
+nr_uci_mapping_t init_nr_uci_pusch_demux(const nfapi_nr_pusch_pdu_t *pusch_pdu,
+                                         rate_match_info_uci_t *uci_info,
+                                         NR_DL_FRAME_PARMS *frame_parms,
+                                         NR_gNB_PUSCH *pusch_vars)
+{
+  nr_uci_mapping_t map = {0};
+  int first_non_dmrs_sym = 0;
+  int after_dmrs_symb = 0;
+  uint32_t bits_per_re = pusch_pdu->nrOfLayers * pusch_pdu->qam_mod_order;
+  get_dmrs_uci_symbol_info(pusch_pdu->start_symbol_index,
+                           pusch_pdu->nr_of_symbols,
+                           pusch_pdu->ul_dmrs_symb_pos,
+                           &first_non_dmrs_sym,
+                           &after_dmrs_symb);
+  // get_dmrs_uci_symbol_info computes values relative to start
+  first_non_dmrs_sym += pusch_pdu->start_symbol_index;
+  after_dmrs_symb += pusch_pdu->start_symbol_index;
+  // Track how many REs we have successfully "assigned" across symbols
+  uint32_t re_assigned_ack = 0;
+  uint32_t re_actual_ack = 0;
+  uint32_t M_ul[14] = {0};
+  uint32_t curr_ack_offset = 0;
+  map.ulsch_offset[0] = 0;
+  if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_UCI)) {
+    for (int s = 0; s < frame_parms->symbols_per_slot; s++) {
+      if (s < frame_parms->symbols_per_slot - 1)
+        map.ulsch_offset[s + 1] = map.ulsch_offset[s] + (pusch_vars->ul_valid_re_per_slot[s] * bits_per_re);
+    }
+    return map;
+  }
+
+  int Q_ack = uci_info->E_uci_ACK / bits_per_re; // includes reserved resources if O_ack <= 2
+  for (int s = 0; s < frame_parms->symbols_per_slot; s++) {
+    // resources available for transmission of data in PUSCH symbol
+    M_ul[s] = pusch_vars->ul_valid_re_per_slot[s];
+    map.d_ack[s] = 0;
+    map.d_ack_rvd[s] = 0;
+    map.ack_offset[s] = curr_ack_offset;
+    // symbols after the first set of consecutive symbol(s) carrying DMRS
+    bool is_ack_sym = (s >= after_dmrs_symb) && !IS_BIT_SET(pusch_pdu->ul_dmrs_symb_pos, s);
+    // if the symbol is valid for ACK and there are still ACK resources to be placed
+    if (is_ack_sym && re_assigned_ack < Q_ack) {
+      uint32_t re_remaining = Q_ack - re_assigned_ack; // includes reserved resources if O_ack <= 2
+      uint32_t re_remaining_actual = uci_info->Q_dash_ACK - re_actual_ack;
+      // if the remaining ACK resources to be placed are less than the ones available in the symbol
+      if (re_remaining < pusch_vars->ul_valid_re_per_slot[s]) {
+        if (uci_info->O_ack <= 2)
+          map.q_ack_rvd[s] += re_remaining;
+        // For O_ack <= 2 the actual ACK REs are a subset of the reserved ones: if fewer actual REs than
+        // reserved REs remain in this symbol, the actual ACK is spread further over the reserved grid.
+        // d_scaling = spacing between actual ACK REs, expressed in reserved-RE units
+        // (0 means there is no actual ACK left to place in this symbol)
+        uint32_t d_scaling = 1;
+        if (uci_info->O_ack <= 2 && re_remaining_actual < map.q_ack_rvd[s])
+          d_scaling = re_remaining_actual ? map.q_ack_rvd[s] / re_remaining_actual : 0;
+        else
+          re_remaining_actual = map.q_ack_rvd[s];
+        map.d_ack[s] = M_ul[s] / re_remaining * d_scaling;
+        if (uci_info->O_ack <= 2)
+          map.d_ack_rvd[s] = M_ul[s] / re_remaining;
+        else
+          M_ul[s] -= re_remaining; // O_ack > 2: ACK REs are removed from available resources
+        // actual ACK REs transmitted on this symbol (reserved REs are only a superset when O_ack <= 2)
+        uint32_t n_actual = (uci_info->O_ack <= 2) ? re_remaining_actual : re_remaining;
+        map.q_ack[s] = n_actual;
+        // advance the ACK bit offset by the number of ACK REs that are actually transmitted in this symbol
+        curr_ack_offset += bits_per_re * n_actual;
+        re_assigned_ack += re_remaining;
+        re_actual_ack += n_actual;
+      } else { // if the remaining ACK resources to be placed are equal or more than the ones available in the symbol
+        // ACK uses every valid RE of the symbol, d = 1, and continues in the next symbol
+        if (uci_info->O_ack > 2)
+          M_ul[s] = 0;
+        else
+          map.q_ack_rvd[s] += pusch_vars->ul_valid_re_per_slot[s];
+        uint32_t d_scaling = 1;
+        if (uci_info->O_ack <= 2 && re_remaining_actual < map.q_ack_rvd[s])
+          d_scaling = re_remaining_actual ? map.q_ack_rvd[s] / re_remaining_actual : 0;
+        else
+          re_remaining_actual = map.q_ack_rvd[s];
+        map.d_ack[s] = d_scaling;
+        if (uci_info->O_ack <= 2)
+          map.d_ack_rvd[s] = 1;
+        uint32_t n_actual = (uci_info->O_ack <= 2) ? re_remaining_actual : pusch_vars->ul_valid_re_per_slot[s];
+        map.q_ack[s] = n_actual;
+        curr_ack_offset += bits_per_re * n_actual;
+        re_assigned_ack += pusch_vars->ul_valid_re_per_slot[s];
+        re_actual_ack += n_actual;
+      }
+    } else
+      map.d_ack[s] = 0;
+  }
+  // if there are no CSI resources to be assigned we conclude the procedure
+  if (uci_info->Q_dash_CSI1 == 0) {
+    // UL-SCH offsets: cumulative data bits per symbol, given the REs left after ACK
+    for (int s = 0; s < frame_parms->symbols_per_slot; s++) {
+      if (s < frame_parms->symbols_per_slot - 1)
+        map.ulsch_offset[s + 1] = map.ulsch_offset[s] + (M_ul[s] * bits_per_re);
+    }
+    return map;
+  }
+
+  uint32_t re_assigned_csi1 = 0;
+  uint32_t re_assigned_csi2 = 0;
+  for (int s = 0; s < frame_parms->symbols_per_slot; s++) {
+    // CSI starts from the first non-DMRS symbol
+    bool is_csi_sym = (s >= first_non_dmrs_sym) && !IS_BIT_SET(pusch_pdu->ul_dmrs_symb_pos, s);
+    // CSI1 cannot be mapped on reserved ACK REs
+    uint32_t re_avail_for_csi1 = M_ul[s] - map.q_ack_rvd[s];
+    map.csi1_offset[s] = re_assigned_csi1 * bits_per_re;
+    map.csi2_offset[s] = re_assigned_csi2 * bits_per_re;
+    if (is_csi_sym && re_assigned_csi1 < uci_info->Q_dash_CSI1 && re_avail_for_csi1 > 0) {
+      uint32_t re_rem_csi1 = uci_info->Q_dash_CSI1 - re_assigned_csi1;
+      // if the remaining CSI1 resources to be placed are less than the ones available in the symbol
+      if (re_rem_csi1 < re_avail_for_csi1) {
+        map.d_csi1[s] = re_avail_for_csi1 / re_rem_csi1;
+        map.q_csi1[s] = re_rem_csi1;
+        M_ul[s] -= re_rem_csi1;
+        re_assigned_csi1 += re_rem_csi1;
+      } else { // if the remaining CSI1 resources to be placed are equal or more than the ones available in the symbol
+        map.d_csi1[s] = 1;
+        map.q_csi1[s] = re_avail_for_csi1;
+        M_ul[s] -= re_avail_for_csi1;
+        re_assigned_csi1 += re_avail_for_csi1;
+      }
+    } else {
+      map.d_csi1[s] = 0;
+      map.q_csi1[s] = 0;
+    }
+    // CSI2 uses whatever is left in the symbol after ACK (O_ack > 2) and CSI1. For O_ack <= 2 this
+    // still includes the reserved ACK REs, which CSI2 may overlap (and which ACK later punctures).
+    uint32_t re_avail_for_csi2 = M_ul[s];
+    if (is_csi_sym && re_assigned_csi2 < uci_info->Q_dash_CSI2 && re_avail_for_csi2 > 0) {
+      uint32_t re_rem_csi2 = uci_info->Q_dash_CSI2 - re_assigned_csi2;
+      // if the remaining CSI2 resources to be placed are less than the ones available in the symbol
+      if (re_rem_csi2 < re_avail_for_csi2) {
+        map.d_csi2[s] = re_avail_for_csi2 / re_rem_csi2;
+        map.q_csi2[s] = re_rem_csi2;
+        M_ul[s] -= re_rem_csi2;
+        re_assigned_csi2 += re_rem_csi2;
+      } else { // if the remaining CSI2 resources to be placed are equal or more than the ones available in the symbol
+        map.d_csi2[s] = 1;
+        map.q_csi2[s] = re_avail_for_csi2;
+        M_ul[s] = 0;
+        re_assigned_csi2 += re_avail_for_csi2;
+      }
+    } else {
+      map.d_csi2[s] = 0;
+      map.q_csi2[s] = 0;
+    }
+    // UL-SCH gets the REs left in M_ul[s]; accumulate the offset for the next symbol
+    if (s < frame_parms->symbols_per_slot - 1)
+      map.ulsch_offset[s + 1] = map.ulsch_offset[s] + (M_ul[s] * bits_per_re);
+  }
+  return map;
 }
 
 typedef struct puschSymbolProc_s {
@@ -502,17 +608,14 @@ typedef struct puschSymbolProc_s {
   NR_DL_FRAME_PARMS *frame_parms;
   const nfapi_nr_pusch_pdu_t *rel15_ul;
   NR_gNB_PUSCH *pusch_vars;
+  nr_uci_mapping_t *map_uci;
   int slot;
   int startSymbol;
   int numSymbols;
-  int16_t *llr;
   uint32_t nvar;
+  uint16_t ptrs_symb_pos;
+  c16_t *ptrs_cpe;
   int beam_nb;
-  time_stats_t pusch_extr;
-  time_stats_t pusch_ch_comp;
-  time_stats_t ulsch_llr;
-  time_stats_t ul_demap;
-  time_stats_t ul_unscram;
   // TODO: Remove assumption of contiguous ports after DAS is properly handled in beamforming
   uint16_t ant_port_start;
   task_ans_t *ans;
@@ -523,12 +626,122 @@ typedef struct puschSymbolProc_s {
   NR_gNB_PUSCH **pusch_vars_group;
   int16_t **scrambling_sequences;
   int *layer_offsets;
+  int layers_attenuation;
 } puschSymbolProc_t;
+
+static inline void unscramble_helper(const int16_t *llr_in, const int16_t *seq, int16_t *llr_out, int num_llr)
+{
+  int i = 0;
+  for (; (i + 16) <= num_llr; i += 16) {
+    simde__m256i v_llr = simde_mm256_loadu_si256((const simde__m256i *)&llr_in[i]);
+    simde__m256i v_s = simde_mm256_loadu_si256((const simde__m256i *)&seq[i]);
+    simde_mm256_storeu_si256((simde__m256i *)&llr_out[i], simde_mm256_mullo_epi16(v_llr, v_s));
+  }
+  // scalar tail (fewer than 16 elements left)
+  for (; i < num_llr; i++)
+    llr_out[i] = llr_in[i] * seq[i];
+}
+
+static void symbol_unscrambling_demux(puschSymbolProc_t *rdata, int ue_idx, int s, int size, int16_t llr_in[size])
+{
+  const nfapi_nr_pusch_pdu_t *rel15_ul = rdata->rel15_ul_group[ue_idx];
+  const nr_uci_mapping_t *map_uci = &rdata->map_uci[ue_idx];
+  NR_gNB_PUSCH *joint_pusch_vars = rdata->pusch_vars;
+  NR_gNB_PUSCH *ue_pusch_vars = rdata->pusch_vars_group[ue_idx];
+  const rate_match_info_uci_t *uci_info = &ue_pusch_vars->uci_info;
+  int16_t *s_seq = rdata->scrambling_sequences[ue_idx] + (joint_pusch_vars->llr_offset[s] * rel15_ul->nrOfLayers);
+  uint32_t bits_per_re = rel15_ul->nrOfLayers * rel15_ul->qam_mod_order;
+  uint32_t a_idx = map_uci->ack_offset[s];
+  uint32_t c1_idx = map_uci->csi1_offset[s];
+  uint32_t c2_idx = map_uci->csi2_offset[s];
+  uint32_t u_idx = map_uci->ulsch_offset[s];
+
+  // Fast path: uncrambling only no UCI multiplexed on this symbol
+  bool no_uci = (map_uci->d_ack[s] == 0 && map_uci->d_csi1[s] == 0 && map_uci->d_csi2[s] == 0);
+  if (no_uci) {
+    const int end = joint_pusch_vars->ul_valid_re_per_slot[s] * bits_per_re;
+    int16_t *llr = &ue_pusch_vars->ulsch_llrs[u_idx];
+    unscramble_helper(llr_in, s_seq, llr, end);
+    return;
+  }
+
+  // Per-symbol remaining counts: private to this task
+  uint32_t rem_ack = map_uci->q_ack[s];
+  uint32_t rem_rvd = map_uci->q_ack_rvd[s];
+  uint32_t rem_csi1 = map_uci->q_csi1[s];
+  uint32_t rem_csi2 = map_uci->q_csi2[s];
+  int num_rvd_ack = 0;
+  int num_ack = 0;
+  int num_csi = 0;
+  // unscrambling and UCI demultiplexing
+  for (int re = 0; re < joint_pusch_vars->ul_valid_re_per_slot[s]; re++) {
+    bool is_ack = rem_ack > 0 && map_uci->d_ack[s] > 0 && (re % map_uci->d_ack[s] == 0);
+    bool is_cnt_ack = uci_info->O_ack <= 2
+                      && rem_rvd > 0
+                      && map_uci->d_ack_rvd[s] > 0
+                      && rem_csi1 > 0
+                      && (re % map_uci->d_ack_rvd[s] == 0);
+    bool is_csi1 = rem_csi1 > 0 && map_uci->d_csi1[s] > 0 && ((re - num_ack - num_rvd_ack) % map_uci->d_csi1[s] == 0);
+    bool is_csi2 = rem_csi2 > 0 && map_uci->d_csi2[s] > 0 && ((re - num_ack - num_csi) % map_uci->d_csi2[s] == 0);
+    int16_t *curr_re_llr = &llr_in[re * bits_per_re];
+    int16_t *curr_re_s = &s_seq[re * bits_per_re];
+
+    if (is_cnt_ack) {
+      num_rvd_ack++;
+      rem_rvd--;
+    }
+    if (is_ack) {
+      rem_ack--;
+      if (uci_info->O_ack <= 2) {
+        for (int b = 0; b < bits_per_re; b++) {
+          int bit_in_mod_symbol = b % rel15_ul->qam_mod_order;
+          if (uci_info->O_ack == 1) {
+            // Table 5.3.3.1-1 of 38.212: Only the first bit (d0) is c0
+            // Subsequent bits d1...dN-1 are placeholders (y, x).
+            if (bit_in_mod_symbol == 0)
+              ue_pusch_vars->ack_llrs[a_idx++] = curr_re_llr[b] * curr_re_s[b]; // unscrambling for info bits
+            else if (bit_in_mod_symbol == 1)
+              ue_pusch_vars->ack_llrs[a_idx++] = curr_re_llr[b] * curr_re_s[b - 1]; // y repeats the scrambled c0 (38.211 6.3.1.1)
+            else
+              ue_pusch_vars->ack_llrs[a_idx++] = curr_re_llr[b]; // not unscrambling for placeholder x
+          } else {
+            // Table 5.3.3.1-2 of 38.212
+            // Subsequent bits d1...dN-1 are placeholders (y, x).
+            if (bit_in_mod_symbol == 0 || bit_in_mod_symbol == 1)
+              ue_pusch_vars->ack_llrs[a_idx++] = curr_re_llr[b] * curr_re_s[b]; // unscrambling for info bits
+            else
+              ue_pusch_vars->ack_llrs[a_idx++] = curr_re_llr[b]; // not unscrambling for placeholders x
+          }
+        }
+      } else {
+        // Large ACK (>2 bits): Standard extraction and unscrambling
+        for (int b = 0; b < bits_per_re; b++)
+          ue_pusch_vars->ack_llrs[a_idx++] = curr_re_llr[b] * curr_re_s[b];
+        num_ack++;
+        continue;
+      }
+    }
+    if (is_csi1 && !is_cnt_ack) {
+      for (int b = 0; b < bits_per_re; b++)
+        ue_pusch_vars->csi1_llrs[c1_idx++] = curr_re_llr[b] * curr_re_s[b];
+      rem_csi1--;
+      num_csi++;
+      continue;
+    }
+    if (is_csi2) {
+      for (int b = 0; b < bits_per_re; b++)
+        ue_pusch_vars->csi2_llrs[c2_idx++] = curr_re_llr[b] * curr_re_s[b];
+      rem_csi2--;
+      continue;
+    }
+    unscramble_helper(curr_re_llr, curr_re_s, &ue_pusch_vars->ulsch_llrs[u_idx], bits_per_re);
+    u_idx += bits_per_re;
+  }
+}
 
 static void nr_pusch_symbol_processing(void *arg)
 {
   puschSymbolProc_t *rdata=(puschSymbolProc_t*)arg;
-
   PHY_VARS_gNB *gNB = rdata->gNB;
   NR_DL_FRAME_PARMS *frame_parms = rdata->frame_parms;
   const nfapi_nr_pusch_pdu_t *rel15_ul = rdata->rel15_ul;
@@ -553,61 +766,31 @@ static void nr_pusch_symbol_processing(void *arg)
              llrss,
              soffset,
              symbol,
-             pusch_vars->log2_maxh,
+             pusch_vars->log2_maxh + rdata->layers_attenuation,
              rdata->nvar,
+             rdata->ptrs_symb_pos,
+             rdata->ptrs_cpe[symbol],
              rdata->rxFext_slot_mem,
-             rdata->pusch_ch_est_dmrs_interpl_slot_mem,
-             &rdata->pusch_extr,
-             &rdata->pusch_ch_comp,
-             &rdata->ulsch_llr);
+             rdata->pusch_ch_est_dmrs_interpl_slot_mem);
 
     int nb_re_pusch = pusch_vars->ul_valid_re_per_slot[symbol];
     for (int u = 0; u < rdata->group_size; u++) {
-      NR_gNB_PUSCH *ue_pusch_vars = rdata->pusch_vars_group[u];
-      const nfapi_nr_pusch_pdu_t *ue_pdu = rdata->rel15_ul_group[u];
-      int16_t *ue_scrambling_seq = rdata->scrambling_sequences[u];
-
-      const int ue_layers = ue_pdu->nrOfLayers;
-      const int qam = ue_pdu->qam_mod_order;
+      // layer de-mapping
+      const int ue_layers = rdata->rel15_ul_group[u]->nrOfLayers;
+      int size = ue_layers * buffer_length;
+      int16_t *llr_ptr;
+      int16_t llr_buf[size];  // only needed for multi-layer
       const int layer_off = rdata->layer_offsets[u];
-
-      ue_pusch_vars->llr_offset[symbol] = pusch_vars->llr_offset[symbol];
-      ue_pusch_vars->ul_valid_re_per_slot[symbol] = nb_re_pusch;
-
-      const int sym_bit_offset = ue_pusch_vars->llr_offset[symbol] * ue_layers;
-      int16_t *llr_dest = &ue_pusch_vars->llr[sym_bit_offset];
-      int16_t *s_seq = &ue_scrambling_seq[sym_bit_offset];
-
-      const int n = nb_re_pusch * ue_layers * qam;
-      const int16_t *src;
-
-      // demapping: bring elements into order such that unscrambling is a linear operation
-      // e.g., from "RE0-l0, RE1-l0, ..., REn-l0, RE0-l1, ..." to "RE0-l0, Re0-l1, RE1-l0, ..."
-      // Each REn-ln = q LLRs (q = QAM order {2,4,6,8}, one LLR/bit).
-      start_meas(&rdata->ul_demap);
       if (ue_layers == 1) {
-        // no demapping needed
-        src = llrss[layer_off];
+        llr_ptr = llrss[layer_off];  // zero-copy
       } else {
-        nr_layer_demapping(ue_layers, qam, nb_re_pusch, &llrss[layer_off], llr_dest);
-        src = llr_dest;
+        llr_ptr = llr_buf;
+        const int qam = rdata->rel15_ul_group[u]->qam_mod_order;
+        nr_layer_demapping(ue_layers, qam, nb_re_pusch, &llrss[layer_off], llr_ptr);
       }
-      stop_meas(&rdata->ul_demap);
-
-      // unscrambling
-      start_meas(&rdata->ul_unscram);
-      int k = 0;
-      for (; k + 16 <= n; k += 16) {
-        simde__m256i a = simde_mm256_loadu_si256((const simde__m256i *)(src + k));
-        simde__m256i b = simde_mm256_loadu_si256((const simde__m256i *)(s_seq + k));
-        simde_mm256_storeu_si256((simde__m256i *)(llr_dest + k), simde_mm256_mullo_epi16(a, b));
-      }
-      for (; k < n; k++)
-        llr_dest[k] = src[k] * s_seq[k];
-      stop_meas(&rdata->ul_unscram);
+      symbol_unscrambling_demux(rdata, u, symbol, size, llr_ptr);
     }
   }
-
   // Task running in // completed
   completed_task_ans(rdata->ans);
 }
@@ -635,6 +818,74 @@ static uint32_t average_u32(const uint32_t *x, uint16_t size)
   return (uint32_t)(sum_x / size);
 }
 
+static rate_match_info_uci_t get_uci_on_pusch_info(const nfapi_nr_pusch_pdu_t *pusch_pdu, const nr_ptrs_info_t *ptrs_info, int G)
+{
+  rate_match_info_uci_t uci_info = {0};
+  if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_UCI)) {
+    uci_info.G_ulsch = G;
+    return uci_info;
+  }
+
+  AssertFatal(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA, "Scenario with no ULSCH data not supported yet\n");
+
+  const nfapi_nr_pusch_uci_t *pusch_uci = &pusch_pdu->pusch_uci;
+  int s1 = 0;
+  int s2 = 0;
+  get_s1_s2(&s1,
+            &s2,
+            pusch_pdu->rb_size,
+            pusch_pdu->nr_of_symbols,
+            pusch_pdu->start_symbol_index,
+            pusch_pdu->ul_dmrs_symb_pos,
+            ptrs_info->ptrs_symbols,
+            ptrs_info->n_ptrs);
+
+  // if the number of HARQ-ACK information bits to be transmitted on PUSCH is 0, 1 or 2 bits
+  // the number of reserved resource elements for potential HARQ-ACK transmission is calculated using oack = 2
+  // according to TS 38.212 section 6.2.7, step 1
+  int rev_ack = (pusch_uci->harq_ack_bit_length <= 2) ? 2 : pusch_uci->harq_ack_bit_length;
+  // As per 6.3.2.1.1 of 38.212
+  // If UCI is transmitted on PUSCH without UL-SCH and the UCI includes CSI part 1 without CSI part 2
+  // We need to generate a sequence of bits with A = 2 even if number of HARQ bits is < 2
+  uci_info.O_ack = pusch_uci->harq_ack_bit_length;
+  if (!(pusch_pdu->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_DATA)
+      && pusch_uci->harq_ack_bit_length < 2
+      && pusch_uci->csi_part1_bit_length > 0
+      && pusch_uci->csi_part2_bit_length == 0)
+    uci_info.O_ack = 2;
+  double alpha = get_alpha_scaling_value(pusch_uci->alpha_scaling);
+  // Calculate sumKr (total bits in all code blocks)
+  int kcb = pusch_pdu->maintenance_parms_v3.ldpcBaseGraph == 1 ? 8448 : 3840;
+  int B = lenWithCrc(1, pusch_pdu->pusch_data.tb_size << 3);
+  int C = get_C(B, kcb);
+  int Bprime = B <= kcb ? B : B + (C * 24);
+  int Kprime = Bprime / C;
+  int Zout = get_Zout(get_Kb(pusch_pdu->maintenance_parms_v3.ldpcBaseGraph, B), Kprime);
+  uint32_t sumKr = get_K(Zout, pusch_pdu->maintenance_parms_v3.ldpcBaseGraph) * C;
+
+  // get the number of coded HARQ-ACK symbols and bits, TS 38.212 section 6.3.2.4.1.1
+  double beta = get_beta_offset_harq_ack(pusch_uci->beta_offset_harq_ack);
+  uci_info.Q_dash_ACK = get_Qd(uci_info.O_ack, beta, alpha, sumKr, s1, s2, 0);
+  int Q_ack_rev = get_Qd(rev_ack, beta, alpha, sumKr, s1, s2, 0);
+  uci_info.E_uci_ACK_actual = uci_info.Q_dash_ACK * pusch_pdu->nrOfLayers * pusch_pdu->qam_mod_order;
+  uci_info.E_uci_ACK = Q_ack_rev * pusch_pdu->nrOfLayers * pusch_pdu->qam_mod_order;
+
+  // get the number of coded CSI part 1 symbols and bits, TS 38.212 section 6.3.2.4.1.2
+  const double beta_csi1 = get_beta_offset_csi(pusch_uci->beta_offset_csi1);
+  int sub = uci_info.O_ack > 2 ? uci_info.Q_dash_ACK : Q_ack_rev;
+  uci_info.Q_dash_CSI1 = get_Qd(pusch_uci->csi_part1_bit_length, beta_csi1, alpha, sumKr, s1, s1, sub);
+  uci_info.E_uci_CSI1 = uci_info.Q_dash_CSI1 * pusch_pdu->nrOfLayers * pusch_pdu->qam_mod_order;
+
+  // get the number of coded CSI part 2 symbols and bits, TS 38.212 section 6.3.2.4.1.3
+  const double beta_csi2 = get_beta_offset_csi(pusch_uci->beta_offset_csi2);
+  sub = uci_info.Q_dash_CSI1 + (uci_info.O_ack > 2 ? uci_info.Q_dash_ACK : 0);
+  uci_info.Q_dash_CSI2 = get_Qd(pusch_uci->csi_part2_bit_length, beta_csi2, alpha, sumKr, s1, s1, sub);
+  uci_info.E_uci_CSI2 = uci_info.Q_dash_CSI2 * pusch_pdu->nrOfLayers * pusch_pdu->qam_mod_order;
+
+  uci_info.G_ulsch = G - uci_info.E_uci_CSI1 - uci_info.E_uci_CSI2 - (uci_info.O_ack > 2 ? uci_info.E_uci_ACK : 0);
+  return uci_info;
+}
+
 int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                          NR_gNB_PUSCH **pusch_vars_group,
                          const nfapi_nr_pusch_pdu_t **rel15_ul_group,
@@ -652,17 +903,28 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                                               rel15_ul_ref->beamforming.prgs_list[0].dig_bf_interface_list[0].beam_idx,
                                               p->numSpatialStreamIndices > 0 ? p->spatialStreamIndices[0] : 0);
 
-  uint32_t bwp_start_subcarrier =
-      ((rel15_ul_ref->rb_start + rel15_ul_ref->bwp_start) * NR_NB_SC_PER_RB + frame_parms->first_carrier_offset)
-      % frame_parms->ofdm_symbol_size;
+  uint32_t bwp_start_subcarrier = (rel15_ul_ref->rb_start + rel15_ul_ref->bwp_start) * NR_NB_SC_PER_RB;
   LOG_D(PHY,
-        "pusch %d.%d : bwp_start_subcarrier %d, rb_start %d, first_carrier_offset %d\n",
+        "pusch %d.%d : bwp_start_subcarrier %d, rb_start %d\n",
         frame,
         slot,
         bwp_start_subcarrier,
-        rel15_ul_ref->rb_start,
-        frame_parms->first_carrier_offset);
+        rel15_ul_ref->rb_start);
   LOG_D(PHY, "pusch %d.%d : ul_dmrs_symb_pos %x\n", frame, slot, rel15_ul_ref->ul_dmrs_symb_pos);
+
+  // Softscope dumps the whole slot grid; clear unused symbols so they do not keep
+  // stale constellation points. scopeData is set only when nrscope is loaded (--doscope).
+  if (gNB->scopeData) {
+    const int rxdataF_comp_symbol_size = ceil_mod(frame_parms->N_RB_UL * NR_NB_SC_PER_RB, 16);
+    const int rxdataF_comp_slot_size = rxdataF_comp_symbol_size * frame_parms->symbols_per_slot;
+    for (int ue = 0; ue < group_size; ue++) {
+      NR_gNB_PUSCH *pusch_vars = pusch_vars_group[ue];
+      const int n_buf = rel15_ul_group[ue]->nrOfLayers;
+      for (int i = 0; i < n_buf; i++)
+        memset(pusch_vars->rxdataF_comp[i], 0, sizeof(*pusch_vars->rxdataF_comp[i]) * rxdataF_comp_slot_size);
+      memset(pusch_vars->ul_valid_re_per_slot, 0, sizeof(*pusch_vars->ul_valid_re_per_slot) * frame_parms->symbols_per_slot);
+    }
+  }
 
   // Memories to store data for data recording
   int buffer_length_slot = rel15_ul_ref->rb_size * NR_NB_SC_PER_RB * NR_SYMBOLS_PER_SLOT;
@@ -752,13 +1014,47 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
     }
   }
 
+  // PTRS processing.
+  const bool is_ptrs = rel15_ul_ref->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS;
+  c16_t cpe[NR_SYMBOLS_PER_SLOT];
+  for (uint s = 0; s < NR_SYMBOLS_PER_SLOT; s++)
+    cpe[s] = (c16_t){.r = INT16_MAX}; // zero phase error.
+  nr_ptrs_info_t ptrs_info = {0};
+  if (is_ptrs) {
+    if (rel15_ul_ref->pusch_ptrs.num_ptrs_ports != 1)
+      LOG_W(NR_PHY, "Multi-port PTRS not supported, skipping PTRS processing\n");
+    else {
+      const NR_DL_FRAME_PARMS *fp = frame_parms;
+      ptrs_proc_t p = {.k_ptrs = rel15_ul_ref->pusch_ptrs.ptrs_freq_density,
+                       .k_re_ref = rel15_ul_ref->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset,
+                       .symbols_per_slot = fp->symbols_per_slot,
+                       .start_rb = rel15_ul_ref->rb_start,
+                       .num_rb = rel15_ul_ref->rb_size,
+                       .N_RB = fp->N_RB_UL,
+                       .start_symb = rel15_ul_ref->start_symbol_index,
+                       .num_symb = rel15_ul_ref->nr_of_symbols,
+                       .dmrs_symb_pos = rel15_ul_ref->ul_dmrs_symb_pos,
+                       .nid = fp->Nid_cell,
+                       .nscid = rel15_ul_ref->scid,
+                       .ofdm_symbol_size = fp->ofdm_symbol_size,
+                       .slot = slot,
+                       .rnti = rel15_ul_ref->rnti};
+      const int slot_offset = (p.slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * p.ofdm_symbol_size;
+      c16_t *rxdataF = (c16_t *)&gNB->common_vars.rxdataF[ant_port_start][slot_offset];
+      ptrs_info.n_ptrs =
+          nr_ptrs_run(&p, rel15_ul_ref->pusch_ptrs.ptrs_time_density, rxdataF, (const c16_t *)joint_pv->ul_ch_estimates[0], cpe);
+      ptrs_info.ptrs_symbols = p.ptrs_symb_pos;
+    }
+  }
+
   if (dmrs_symb_idx > 0)
     nvar /= (dmrs_symb_idx * total_layers);
 
   // averaging time domain channel estimates
   // Change to joint processing
   const uint8_t num_sp_streams = rel15_ul_ref->param_v4.numSpatialStreamIndices;
-  if (gNB->chest_time == 1)
+  if (gNB->chest_time == 1) {
+    AssertFatal(!is_ptrs, "Time domain averaging of DMRS estimates not allowed with PTRS\n");
     nr_chest_time_domain_avg(frame_parms,
                              joint_pv->ul_ch_estimates,
                              rel15_ul_ref->nr_of_symbols,
@@ -767,6 +1063,7 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
                              rel15_ul_ref->rb_size,
                              total_layers,
                              num_sp_streams);
+  }
 
   // ULSCH signal and noise power measurements
   // This is same for all the UEs in the group
@@ -778,8 +1075,6 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
               false);
 
   int start_sc = (rel15_ul_ref->bwp_start + rel15_ul_ref->rb_start) * NR_NB_SC_PER_RB;
-  int middle_sc = frame_parms->ofdm_symbol_size - frame_parms->first_carrier_offset;
-  int end_sc = (start_sc + rel15_ul_ref->rb_size * NR_NB_SC_PER_RB - 1) % frame_parms->ofdm_symbol_size;
   for (int aa_pusch = 0; aa_pusch < num_sp_streams; aa_pusch++) {
     const int aarx = ant_port_start + aa_pusch;
     DevAssert(aarx < sizeofArray(joint_pv->ulsch_power));
@@ -789,16 +1084,9 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
 
     for (uint8_t symbol = rel15_ul_ref->start_symbol_index; symbol < end_symbol; symbol++) {
       int offset0 = ((slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot + symbol) * frame_parms->ofdm_symbol_size;
-      int offset = offset0 + (frame_parms->first_carrier_offset + start_sc) % frame_parms->ofdm_symbol_size;
+      int offset = offset0 + start_sc;
       c16_t *ul_ch = &gNB->common_vars.rxdataF[aarx][offset];
-      if (end_sc < start_sc) {
-        int64_t symb_energy_aux = signal_energy_nodc(ul_ch, middle_sc - start_sc) * (middle_sc - start_sc);
-        ul_ch = &gNB->common_vars.rxdataF[aarx][offset0];
-        symb_energy_aux += (signal_energy_nodc(ul_ch, end_sc + 1) * (end_sc + 1));
-        symb_energy += symb_energy_aux / (rel15_ul_ref->rb_size * NR_NB_SC_PER_RB);
-      } else {
-        symb_energy += signal_energy_nodc(ul_ch, rel15_ul_ref->rb_size * NR_NB_SC_PER_RB);
-      }
+      symb_energy += signal_energy_nodc(ul_ch, rel15_ul_ref->rb_size * NR_NB_SC_PER_RB);
     }
     joint_pv->ulsch_power[aa_pusch] += (symb_energy / rel15_ul_ref->nr_of_symbols);
 
@@ -813,16 +1101,8 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   // This is assumed to be same for all the UEs (same PTRS configuration for all UEs)
   uint32_t unav_res = 0;
   if (rel15_ul_ref->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) {
-    uint16_t ptrsSymbPos = 0;
-    set_ptrs_symb_idx(&ptrsSymbPos,
-                      rel15_ul_ref->nr_of_symbols,
-                      rel15_ul_ref->start_symbol_index,
-                      1 << rel15_ul_ref->pusch_ptrs.ptrs_time_density,
-                      rel15_ul_ref->ul_dmrs_symb_pos);
-    int ptrsSymbPerSlot = get_ptrs_symbols_in_slot(ptrsSymbPos, rel15_ul_ref->start_symbol_index, rel15_ul_ref->nr_of_symbols);
-    int n_ptrs =
-        (rel15_ul_ref->rb_size + rel15_ul_ref->pusch_ptrs.ptrs_freq_density - 1) / rel15_ul_ref->pusch_ptrs.ptrs_freq_density;
-    unav_res = n_ptrs * ptrsSymbPerSlot;
+    int ptrsSymbPerSlot = get_ptrs_symbols_in_slot(ptrs_info.ptrs_symbols, rel15_ul_ref->start_symbol_index, rel15_ul_ref->nr_of_symbols);
+    unav_res = ptrs_info.n_ptrs * ptrsSymbPerSlot;
   }
 
   // Scrambling initialization
@@ -832,11 +1112,12 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   int nb_re_dmrs = factor * rel15_ul_ref->num_dmrs_cdm_grps_no_data;
 
   int max_G = 0;
+  int G[group_size];
   for (int u = 0; u < group_size; u++) {
     const nfapi_nr_pusch_pdu_t *p = rel15_ul_group[u];
-    int G_u = nr_get_G(p->rb_size, p->nr_of_symbols, nb_re_dmrs, number_dmrs_symbols, unav_res, p->qam_mod_order, p->nrOfLayers);
-    if (G_u > max_G)
-      max_G = G_u;
+    G[u] = nr_get_G(p->rb_size, p->nr_of_symbols, nb_re_dmrs, number_dmrs_symbols, unav_res, p->qam_mod_order, p->nrOfLayers);
+    if (G[u] > max_G)
+      max_G = G[u];
   }
 
   const uint64_t num_scrambling_bytes = group_size * (max_G + 96) * sizeof(int16_t);
@@ -853,16 +1134,20 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   for (int u = 0; u < group_size; u++) {
     scrambling_sequences_arr[u] = scrambling_sequences[u];
     const nfapi_nr_pusch_pdu_t *p = rel15_ul_group[u];
-    int G_u = nr_get_G(p->rb_size, p->nr_of_symbols, nb_re_dmrs, number_dmrs_symbols, unav_res, p->qam_mod_order, p->nrOfLayers);
-    nr_codeword_unscrambling_init(scrambling_sequences_arr[u], G_u, 0, p->data_scrambling_id, p->rnti);
+    nr_codeword_unscrambling_init(scrambling_sequences_arr[u], G[u], 0, p->data_scrambling_id, p->rnti);
   }
 
-  // Computation of channel levels
-  int nb_re_pusch = 0, meas_symbol = -1;
-  for (meas_symbol = rel15_ul_ref->start_symbol_index; meas_symbol < end_symbol; meas_symbol++)
-    if ((nb_re_pusch = get_nb_re_pusch(frame_parms, &joint_pdu, meas_symbol)) > 0)
-      break;
+  int meas_symbol = -1;
+  for (int sym = 0; sym < frame_parms->symbols_per_slot; sym++) {
+    if (sym >= rel15_ul_ref->start_symbol_index && sym < rel15_ul_ref->start_symbol_index + rel15_ul_ref->nr_of_symbols) {
+      joint_pv->ul_valid_re_per_slot[sym] = get_nb_re_pusch(frame_parms, &joint_pdu, sym, &ptrs_info);
+      if (meas_symbol == -1 && joint_pv->ul_valid_re_per_slot[sym] != 0)
+        meas_symbol = sym;
+    } else
+      joint_pv->ul_valid_re_per_slot[sym] = 0;
+  }
 
+  int nb_re_pusch = joint_pv->ul_valid_re_per_slot[meas_symbol];
   AssertFatal(nb_re_pusch > 0 && meas_symbol >= 0,
               "nb_re_pusch %d cannot be 0 or meas_symbol %d cannot be negative here\n",
               nb_re_pusch,
@@ -878,40 +1163,39 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
     dmrs_symbol = get_valid_dmrs_idx_for_channel_est(rel15_ul_ref->ul_dmrs_symb_pos, meas_symbol);
   else // average of channel estimates stored in first symbol
     dmrs_symbol = get_next_dmrs_symbol_in_slot(rel15_ul_ref->ul_dmrs_symb_pos, rel15_ul_ref->start_symbol_index, end_symbol);
-  int size_est = nb_re_pusch * frame_parms->symbols_per_slot;
-  __attribute__((aligned(32))) int ul_ch_estimates_ext[total_layers * num_sp_streams][size_est];
+  int size_est = ceil_mod(nb_re_pusch * frame_parms->symbols_per_slot, 16);
+  __attribute__((aligned(64))) c16_t ul_ch_estimates_ext[total_layers][num_sp_streams][size_est];
   memset(ul_ch_estimates_ext, 0, sizeof(ul_ch_estimates_ext));
   int buffer_length = rel15_ul_ref->rb_size * NR_NB_SC_PER_RB;
   c16_t temp_rxFext[num_sp_streams][buffer_length] __attribute__((aligned(32)));
   for (int aarx = 0; aarx < num_sp_streams; aarx++)
     for (int nl = 0; nl < total_layers; nl++) {
       start_meas(&gNB->pusch_extraction_stats);
-      nr_ulsch_extract_rbs(gNB->common_vars.rxdataF[ant_port_start + aarx],
+      nr_ulsch_extract_rbs(gNB->common_vars.rxdataF[ant_port_start + aarx] + soffset + meas_symbol * frame_parms->ofdm_symbol_size,
                            (c16_t *)joint_pv->ul_ch_estimates[nl * num_sp_streams + aarx],
                            temp_rxFext[aarx],
-                           (c16_t *)&ul_ch_estimates_ext[nl * num_sp_streams + aarx][meas_symbol * nb_re_pusch],
-                           soffset + meas_symbol * frame_parms->ofdm_symbol_size,
+                           &ul_ch_estimates_ext[nl][aarx][meas_symbol * nb_re_pusch],
                            dmrs_symbol * frame_parms->ofdm_symbol_size,
                            (rel15_ul_ref->ul_dmrs_symb_pos >> meas_symbol) & 0x01,
                            &joint_pdu,
-                           frame_parms);
+                           frame_parms,
+                           rel15_ul_ref->rnti,
+                           IS_BIT_SET(ptrs_info.ptrs_symbols, meas_symbol));
       stop_meas(&gNB->pusch_extraction_stats);
     }
-
-  uint8_t shift_ch_ext = total_layers > 1 ? log2_approx(max_ch >> 11) : 0;
 
   //----------------------------------------------------------
   //--------------------- Channel Scaling --------------------
   //----------------------------------------------------------
-  nr_scale_channel(size_est, ul_ch_estimates_ext, meas_symbol, nb_re_pusch, total_layers, num_sp_streams, shift_ch_ext);
 
-  int avg[num_sp_streams * total_layers];
-  nr_channel_level(meas_symbol, size_est, (c16_t(*)[size_est])ul_ch_estimates_ext, num_sp_streams, total_layers, avg, nb_re_pusch);
+  int avg[total_layers][num_sp_streams];
+  for (int i = 0; i < total_layers; i++)
+    nr_channel_level(meas_symbol, size_est, ul_ch_estimates_ext[i], num_sp_streams, avg[i], nb_re_pusch);
 
   int avgs = 0;
   for (int nl = 0; nl < total_layers; nl++)
     for (int aarx = 0; aarx < num_sp_streams; aarx++)
-      avgs = cmax(avgs, avg[nl * num_sp_streams + aarx]);
+      avgs = cmax(avgs, avg[nl][aarx]);
 
   if (total_layers == 2 && rel15_ul_ref->qam_mod_order > 6)
     joint_pv->log2_maxh = (log2_approx(avgs) >> 1) - 3; // for MMSE
@@ -920,9 +1204,16 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   else
     joint_pv->log2_maxh = (log2_approx(avgs) >> 1) + 1 + log2_approx(num_sp_streams >> 1);
 
-  if (joint_pv->log2_maxh < 0)
-    joint_pv->log2_maxh = 0;
+  if (joint_pv->log2_maxh < 1)
+    joint_pv->log2_maxh = 1;
+  else if (joint_pv->log2_maxh > 14)
+    joint_pv->log2_maxh = 14;
 
+  nr_uci_mapping_t map_uci[group_size];
+  for (int u = 0; u < group_size; u++) {
+    pusch_vars_group[u]->uci_info = get_uci_on_pusch_info(rel15_ul_group[u], &ptrs_info, G[u]);
+    map_uci[u] = init_nr_uci_pusch_demux(rel15_ul_group[u], &pusch_vars_group[u]->uci_info, frame_parms, joint_pv);
+  }
   stop_meas(&gNB->rx_pusch_init_stats);
 
   start_meas(&gNB->rx_pusch_symbol_processing_stats);
@@ -939,7 +1230,6 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
     int res_per_task = 0;
     for (int s = 0; s < numSymbols && s + symbol < end_symbol; s++) {
       int curr_sym = symbol + s;
-      joint_pv->ul_valid_re_per_slot[curr_sym] = get_nb_re_pusch(frame_parms, &joint_pdu, curr_sym);
       if (curr_sym == rel15_ul_ref->start_symbol_index) {
         joint_pv->llr_offset[curr_sym] = 0;
       } else {
@@ -965,21 +1255,19 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
       // Last task processes remainder symbols
       rdata->numSymbols = task_index == loop_iter - 1 ? rel15_ul_ref->nr_of_symbols - (loop_iter - 1) * numSymbols : numSymbols;
       rdata->pusch_vars = joint_pv;
-      rdata->llr = joint_pv->llr;
+      rdata->ptrs_symb_pos = ptrs_info.ptrs_symbols;
+      rdata->ptrs_cpe = cpe;
       rdata->nvar = nvar;
       rdata->ant_port_start = ant_port_start;
       rdata->rxFext_slot_mem = rxFext_slot_mem;
       rdata->pusch_ch_est_dmrs_interpl_slot_mem = pusch_ch_est_dmrs_interpl_slot_mem;
-      reset_meas(&rdata->pusch_extr);
-      reset_meas(&rdata->pusch_ch_comp);
-      reset_meas(&rdata->ulsch_llr);
-      reset_meas(&rdata->ul_demap);
-      reset_meas(&rdata->ul_unscram);
       rdata->group_size = group_size;
       rdata->rel15_ul_group = rel15_ul_group;
       rdata->pusch_vars_group = pusch_vars_group;
       rdata->scrambling_sequences = scrambling_sequences_arr;
       rdata->layer_offsets = layer_offset;
+      rdata->layers_attenuation = total_layers ? log2_approx(max_ch >> 11) : 0;
+      rdata->map_uci = map_uci;
 
       if (rel15_ul_ref->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) {
         nr_pusch_symbol_processing(rdata);
@@ -1044,15 +1332,6 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
 #endif
 
   join_task_ans(&ans);
-  for (int i = 0; i < sz_arr; ++i) {
-    // retrieve measurements
-    puschSymbolProc_t *rdata = &arr[i];
-    merge_meas(&gNB->pusch_extraction_stats, &rdata->pusch_extr);
-    merge_meas(&gNB->pusch_channel_compensation_stats, &rdata->pusch_ch_comp);
-    merge_meas(&gNB->ulsch_llr_stats, &rdata->ulsch_llr);
-    merge_meas(&gNB->ulsch_layer_demapping_stats, &rdata->ul_demap);
-    merge_meas(&gNB->ulsch_unscrambling_stats, &rdata->ul_unscram);
-  }
   for (int u = 0; u < group_size; u++) {
     NR_gNB_PUSCH *pv = pusch_vars_group[u];
     // Copy unavailable resources per UE
@@ -1089,6 +1368,6 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
     gNBunlockScopeData(gNB, gNBPuschRxIq)
   }
   uint32_t total_llrs = total_res * rel15_ul_ref->qam_mod_order * rel15_ul_ref->nrOfLayers;
-  gNBscopeCopyWithMetadata(gNB, gNBPuschLlr, pusch_vars_group[0]->llr, sizeof(c16_t), 1, total_llrs, 0, &mt);
+  gNBscopeCopyWithMetadata(gNB, gNBPuschLlr, pusch_vars_group[0]->ulsch_llrs, sizeof(c16_t), 1, total_llrs, 0, &mt);
   return 0;
 }

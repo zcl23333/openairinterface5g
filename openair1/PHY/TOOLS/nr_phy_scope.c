@@ -498,10 +498,9 @@ static void puschLLR (OAIgraph_t *graph, scopeData_t *p, int nb_UEs) {
   int coded_bits_per_codeword = num_re*Qm;
 
   for (int ue = uestart; ue < nb_UEs; ue++) {
-    if (p->gNB->pusch_vars &&
-        p->gNB->pusch_vars[ue].llr ) {
-      int16_t *pusch_llr = (int16_t *)p->gNB->pusch_vars[ue].llr;
-      float *llr=NULL, *bit=NULL;
+    if (p->gNB->pusch_vars && p->gNB->pusch_vars[ue].ulsch_llrs) {
+      int16_t *pusch_llr = (int16_t *)p->gNB->pusch_vars[ue].ulsch_llrs;
+      float *llr = NULL, *bit = NULL;
       int nx = coded_bits_per_codeword;
 #ifdef WEBSRVSCOPE
       nx = websrv_cpllrbuff_tomsg(graph, pusch_llr, coded_bits_per_codeword, ue, 0, 0);
@@ -720,7 +719,7 @@ static void scopeUpdaterGnb(enum PlotTypeGnbIf plotType, int numElt)
 
 STATICFORXSCOPE void gNBinitScope(scopeParms_t *p)
 {
-  AssertFatal(p->gNB->scopeData = calloc_or_fail(sizeof(scopeData_t), 1), "");
+  p->gNB->scopeData = calloc_or_fail(sizeof(scopeData_t), 1);
   scopeData_t *scope=(scopeData_t *) p->gNB->scopeData;
   scope->argc=p->argc;
   scope->argv=p->argv;
@@ -1120,7 +1119,7 @@ static void *nrUEscopeThread(void *arg) {
 
 STATICFORXSCOPE void nrUEinitScope(PHY_VARS_NR_UE *ue)
 {
-  AssertFatal(ue->scopeData = calloc_or_fail(sizeof(scopeData_t), 1), "");
+  ue->scopeData = calloc_or_fail(sizeof(scopeData_t), 1);
   scopeData_t *scope=(scopeData_t *) ue->scopeData;
   scope->copyData = copyData;
 #ifndef WEBSRVSCOPE

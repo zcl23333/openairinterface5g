@@ -29,6 +29,13 @@ void nr_modulation(const uint32_t *in,
                    uint16_t mod_order,
                    int16_t *out);
 
+bool nr_modulation_layer_mapping(const uint32_t *in,
+                                 uint32_t length,
+                                 uint16_t mod_order,
+                                 uint8_t n_layers,
+                                 int layerSz,
+                                 c16_t tx_layers[][layerSz]);
+
 /*! \brief Perform NR layer mapping. TS 38.211 V15.4.0 subclause 7.3.1.3
   @param[in] mod_symbs, double Pointer to modulated symbols for each codeword
   @param[in] n_layers, number of layers
@@ -66,8 +73,7 @@ int nr_symbol_fep_ul(const NR_DL_FRAME_PARMS *fp,
                      c16_t *rxdataF,
                      unsigned char symbol,
                      unsigned char slot,
-                     int sample_offset,
-                     time_stats_t *dft_stats);
+                     int sample_offset);
 
 /*!
 \brief This function implements the dft transform precoding in PUSCH
@@ -89,7 +95,6 @@ void nr_beam_precoding(c16_t **txdataF,
 
 void apply_nr_rotation_TX(const NR_DL_FRAME_PARMS *fp,
                           c16_t *txdataF,
-                          bool is_flat_buff,
                           const c16_t *symbol_rotation,
                           int slot,
                           int nb_rb,
@@ -109,19 +114,19 @@ void perform_symbol_rotation(const int nsymb, const int numerology_index, double
 void init_symbol_rotation(NR_DL_FRAME_PARMS *fp);
 
 void init_timeshift_rotation(const int ofdm_symbol_size,
+                             const int nbins,
                              const int nb_prefix_samples,
                              const uint ofdm_offset_divisor,
                              c16_t *timeshift_symbol_rotation);
 
-void apply_nr_rotation_symbol_RX(const int symbols_per_slot,
-                                 const int slots_per_subframe,
-                                 const c16_t *timeshift_symbol_rotation,
-                                 const int first_carrier_offset,
-                                 c16_t *rxdataF,
-                                 const c16_t *rot,
-                                 int nb_rb,
-                                 int slot,
-                                 int symbol);
+void apply_nr_rotation_symbol_fftshifted_RX(const int symbols_per_slot,
+                                            const int slots_per_subframe,
+                                            const c16_t *shift_rot,
+                                            c16_t *rxdataF,
+                                            const c16_t *rot,
+                                            const int nb_rb,
+                                            const int slot,
+                                            const int symbol);
 
 /*! \brief Perform NR precoding. TS 38.211 V15.4.0 subclause 6.3.1.5
   @param[in] datatx_F_precoding, Pointer to n_layers*re data array
@@ -152,11 +157,73 @@ void nr_layer_precoder_simd(const int n_layers,
                             const int re_cnt,
                             c16_t *txdataF_precoded);
 
-void fft_shift(const c16_t *in,
-               uint32_t in_symb_sz,
-               uint16_t num_prb,
-               c16_t *out,
-               uint16_t fft_size_out,
-               uint16_t start_symb,
-               uint16_t num_symb);
+void nr_normal_prefix_mod(c16_t *txdataF,
+                          c16_t *txdata,
+                          uint8_t nsymb,
+                          const NR_DL_FRAME_PARMS *frame_parms,
+                          uint32_t slot,
+                          bool was_symbol_used[NR_SYMBOLS_PER_SLOT]);
+
+// FFT shift routines
+void fftshift(const c16_t *in, c16_t *out, int nbins, int fft_size);
+void fftshift_inplace(c16_t *in, int nbins, int fft_size);
+void fftshift_inverse(const c16_t *in, c16_t *out, int nbins, int fft_size);
+void fftshift_inverse_inplace(c16_t *in, int nbins, int fft_size);
+
+/*! \brief Fast 2-port / 2-layer precoder: writes both antenna outputs in one
+   pass, exploiting that every 2x2 codebook weight is +/-1 or +/-j times a
+   common scale. See nr_modulation.c for details.
+  @param[in]  txdataF_res_mapped Tx data after resource mapping (2 layers).
+  @param[in]  weights            2x2 precoding matrix weights [layer][port].
+  @param[in]  re_cnt             Number of RE to write, should be multiple of 4.
+  @param[out] txdataF_precoded_ant0/ant1  Precoded data for antenna ports 0 and 1.
+*/
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_QRDMX)
+/* The rank-2 specialisation below is dispatched only on ARMv8.0, the one core class where
+   it measures faster than the general Nx4 kernel (see nr_dlsch.c). Elsewhere -- ARMv8.1+
+   and x86 -- rank 2 goes through the general kernel. */
+
+/*! \brief Fused 2-layer / 4-port cross-polar precoder: writes the port pair (p, p+2) in
+   one pass, sharing the two complex multiplies between the polarisations. Halves the MAC
+   count versus calling nr_layer_precoder_simd() per port. Accurate to ~1 LSB of the
+   codebook weight, not bit-exact - see nr_modulation.c.
+  @param[in]  txdataF_res_mapped Tx data after resource mapping (2 layers).
+  @param[in]  weights            precoding weights [layer][port].
+  @param[in]  p                  low port of the pair; the high port is p+2.
+  @param[in]  phi_swap,phi_neg   the unit rotation phi relating the two polarisations.
+  @param[in]  re_cnt             Number of RE to write, must be a multiple of 4.
+  @param[out] out_lo, out_hi     Precoded data for ports p and p+2.
+*/
+void nr_layer_precoder_2x4_simd(const int symSz,
+                                const c16_t txdataF_res_mapped[2][symSz],
+                                c16_t weights[NR_MAX_NB_LAYERS][NR_MAX_CSI_PORTS],
+                                const int p,
+                                const bool phi_swap,
+                                const bool phi_neg,
+                                const int sc_offset,
+                                const int re_cnt,
+                                c16_t *out_lo,
+                                c16_t *out_hi);
+#endif // __aarch64__ && !__ARM_FEATURE_QRDMX
+
+void nr_layer_precoder_Nx4_simd(const int n_layers,
+                                const int symSz,
+                                const c16_t txdataF_res_mapped[n_layers][symSz],
+                                c16_t weights[NR_MAX_NB_LAYERS][NR_MAX_CSI_PORTS],
+                                const int p,
+                                const bool phi_swap[NR_MAX_NB_LAYERS],
+                                const bool phi_neg[NR_MAX_NB_LAYERS],
+                                const int sc_offset,
+                                const int re_cnt,
+                                c16_t *out_lo,
+                                c16_t *out_hi);
+
+void nr_layer_precoder_2x2_simd(const int symSz,
+                                const c16_t txdataF_res_mapped[2][symSz],
+                                c16_t weights[NR_MAX_NB_LAYERS][NR_MAX_CSI_PORTS],
+                                const int sc_offset,
+                                const int re_cnt,
+                                c16_t *txdataF_precoded_ant0,
+                                c16_t *txdataF_precoded_ant1);
+
 #endif

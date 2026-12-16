@@ -12,6 +12,12 @@
 #include "PHY/MODULATION/nr_modulation.h"
 #include "PHY/NR_REFSIG/dmrs_nr.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
+
+/* upstream moved this helper out of ptrs_nr.h; keep a local copy */
+static inline uint8_t is_ptrs_symbol(uint8_t l, uint16_t ptrs_symbols)
+{
+  return ((ptrs_symbols >> l) & 1);
+}
 #include "common/utils/nr/nr_common.h"
 #include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
 #include "executables/softmodem-common.h"
@@ -701,11 +707,10 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
   uint16_t dlPtrsSymPos = 0;
   int n_ptrs = 0;
   if (rel15->pduBitmap & 0x1) {
-    set_ptrs_symb_idx(&dlPtrsSymPos,
-                      rel15->NrOfSymbols,
-                      rel15->StartSymbolIndex,
-                      1 << rel15->PTRSTimeDensity,
-                      rel15->dlDmrsSymbPos);
+    dlPtrsSymPos = get_ptrs_symb_idx(rel15->NrOfSymbols,
+                                     rel15->StartSymbolIndex,
+                                     1 << rel15->PTRSTimeDensity,
+                                     rel15->dlDmrsSymbPos);
     n_ptrs = (freq_alloc->num_rbs + rel15->PTRSFreqDensity - 1) / rel15->PTRSFreqDensity;
   }
 
@@ -914,11 +919,10 @@ void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_arr
     int n_ptrs = 0;
     uint32_t ptrsSymbPerSlot = 0;
     if (rel15->pduBitmap & 0x1) {
-      set_ptrs_symb_idx(&dlPtrsSymPos,
-                        rel15->NrOfSymbols,
-                        rel15->StartSymbolIndex,
-                        1 << rel15->PTRSTimeDensity,
-                        rel15->dlDmrsSymbPos);
+      dlPtrsSymPos = get_ptrs_symb_idx(rel15->NrOfSymbols,
+                                       rel15->StartSymbolIndex,
+                                       1 << rel15->PTRSTimeDensity,
+                                       rel15->dlDmrsSymbPos);
       n_ptrs = (dlsch->freq_alloc.num_rbs + rel15->PTRSFreqDensity - 1) / rel15->PTRSFreqDensity;
       ptrsSymbPerSlot = get_ptrs_symbols_in_slot(dlPtrsSymPos, rel15->StartSymbolIndex, rel15->NrOfSymbols);
     }
@@ -970,7 +974,7 @@ void dump_pdsch_stats(FILE *fd, PHY_VARS_gNB *gNB)
     if (stats->active && stats->frame != stats->dlsch_stats.dump_frame) {
       stats->dlsch_stats.dump_frame = stats->frame;
       fprintf(fd,
-              "DLSCH RNTI %x: current_Qm %d, current_RI %d, total_bytes TX %d\n",
+              "DLSCH RNTI %x: current_Qm %d, current_RI %d, total_bytes TX %lu\n",
               stats->rnti,
               stats->dlsch_stats.current_Qm,
               stats->dlsch_stats.current_RI,

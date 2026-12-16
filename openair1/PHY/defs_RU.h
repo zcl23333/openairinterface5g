@@ -82,6 +82,10 @@ typedef struct {
   /// - first index: rx antenna [0..nb_antennas_rx[
   /// - second index: ? [0..2*ofdm_symbol_size*frame_parms->symbols_per_tti[
   int32_t **rxdata;
+  /// \brief beam_id per symbol (kept from the K3 tree)
+  /// - first index: [0..10*frame_parms->symbols_per_slot[
+  /// - second index: beam_id [0.. symbols_per_frame[
+  uint16_t **beam_id;
   /// \brief Holds the last subframe of received data in time domain after removal of 7.5kHz frequency offset.
   /// - first index: rx antenna [0..nb_antennas_rx[
   /// - second index: sample [0..samples_per_tti[
@@ -98,10 +102,6 @@ typedef struct {
   /// - second index: tx antenna [0..nb_antennas_tx[
   /// - third index: frequency [0..]
   int32_t **tdd_calib_coeffs;
-  /// \brief Anaglogue beam ID for each OFDM symbol (used when beamforming not done in RU)
-  /// - first index: concurrent beam
-  /// - second index: beam_id [0.. symbols_per_frame[
-  uint16_t **beam_id;
 } RU_COMMON;
 
 
@@ -484,6 +484,8 @@ typedef struct RU_t_s {
   void (*fh_south_in)(struct RU_t_s *ru, int *frame, int *subframe);
   /// function pointer to synchronous TX fronthaul function
   void (*fh_south_out)(struct RU_t_s *ru, int frame_tx, int tti_tx, uint64_t timestamp_tx);
+  /// NR function pointer for beam API
+  void (*fh_south_ctrl)(struct RU_t_s *ru, int frame, int slot, uint64_t timestamp);
   /// function pointer to synchronous RX fronthaul function (RRU)
   void (*fh_north_out)(struct RU_t_s *ru);
   /// function pointer to asynchronous fronthaul interface
@@ -729,4 +731,5 @@ typedef struct processingData_RU {
   openair0_timestamp_t timestamp_tx;
   RU_t *ru;
 } processingData_RU_t;
+
 #endif //__PHY_DEFS_RU__H__

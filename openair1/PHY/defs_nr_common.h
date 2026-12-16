@@ -33,6 +33,7 @@
 #define NR_PBCH_DMRS_LENGTH 144 // in mod symbols
 #define NR_PBCH_DMRS_LENGTH_DWORD 10 // ceil(2(QPSK)*NR_PBCH_DMRS_LENGTH/32)
 #define NR_PBCH_NUM_RB 20
+#define NR_PBCH_DMRS_METRIC_FLOOR 1e9
 
 /*used for the resource mapping*/
 #define NR_MAX_PDCCH_DMRS_LENGTH 576 // 16(L)*2(QPSK)*3(3 DMRS symbs per REG)*6(REG per CCE)
@@ -76,6 +77,18 @@ typedef enum{
 } nr_ssb_type_e;
 
 typedef struct {
+  uint16_t Q_dash_ACK; // number of coded HARQ-ACK symbols
+  uint16_t E_uci_ACK; // number of coded HARQ-ACK bits (including reserved ones)
+  uint16_t E_uci_ACK_actual; // actual number of coded HARQ-ACK bits
+  uint16_t Q_dash_CSI1; // number of coded CSI part 1 symbols
+  uint16_t E_uci_CSI1; // number of coded CSI part 1 bits
+  uint16_t Q_dash_CSI2; // number of coded CSI part 2 symbols
+  uint16_t E_uci_CSI2; // number of coded CSI part 2 bits
+  uint32_t G_ulsch; // bit capacity of ULSCH
+  int O_ack;
+} rate_match_info_uci_t;
+
+typedef struct nr_srs_info_s {
   uint8_t k_0_p[MAX_NUM_NR_SRS_AP][MAX_NUM_NR_SRS_SYMBOLS];
   uint8_t srs_generated_signal_bits;
   int B_SRS;
@@ -244,36 +257,11 @@ typedef struct {
     int32_t reserved;
 } prs_meas_t;
 
-// Configuration parameters required for 5G Positioning
-// TRP Cartesian Coordinate information
-typedef struct trp_s {
-  // TRP id
-  uint32_t id;
-  // TRP x-axis value
-  uint32_t x_axis;
-  // TRP y-axis value
-  uint32_t y_axis;
-  // TRP z-axis value
-  uint32_t z_axis;
-  // 0 = mm, 1 = cm, 2 = dm
-  uint8_t unit;
-} trp_t;
-
-#define MAX_NUM_TRPs 8
-typedef struct {
-  trp_t trps[MAX_NUM_TRPs];
-  uint8_t num_trp;
-  // Serving gNB indicator
-  bool is_serving_gNB;
-} positioning_config_t;
-
 // rel16 prs k_prime table as per ts138.211 sec.7.4.1.7.2
-#define K_PRIME_TABLE_ROW_SIZE 4
-#define K_PRIME_TABLE_COL_SIZE 12
-#define PRS_K_PRIME_TABLE { {0,1,0,1,0,1,0,1,0,1,0,1}, \
-                            {0,2,1,3,0,2,1,3,0,2,1,3}, \
-                            {0,3,1,4,2,5,0,3,1,4,2,5}, \
-                            {0,6,3,9,1,7,4,10,2,8,5,11} };
+static const int16_t k_prime_table[4][12] = {{0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1},
+                                             {0, 2, 1, 3, 0, 2, 1, 3, 0, 2, 1, 3},
+                                             {0, 3, 1, 4, 2, 5, 0, 3, 1, 4, 2, 5},
+                                             {0, 6, 3, 9, 1, 7, 4, 10, 2, 8, 5, 11}};
 
 #define KHz (1000UL)
 #define MHz (1000*KHz)

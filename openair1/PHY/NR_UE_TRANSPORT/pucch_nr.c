@@ -17,6 +17,8 @@
 #include "common/utils/LOG/log.h"
 #include "bits.h"
 #include "openair1/PHY/NR_REFSIG/nr_refsig.h"
+#include "PHY/MODULATION/nr_modulation.h"
+#include "nr_sequences_tables.h"
 
 #include "T.h"
 //#define NR_UNIT_TEST 1
@@ -96,9 +98,7 @@ void nr_generate_pucch0(c16_t **txdataF,
                                                  pucch_pdu->start_symbol_index,
                                                  nr_slot_tx);
     int l2 = l + pucch_pdu->start_symbol_index;
-    int re_offset = (12 * prb_offset[l]) + frame_parms->first_carrier_offset;
-    if (re_offset>= frame_parms->ofdm_symbol_size) 
-      re_offset-=frame_parms->ofdm_symbol_size;
+    int re_offset = NR_NB_SC_PER_RB * prb_offset[l];
 
     //txptr = &txdataF[0][re_offset];
 #ifdef DEBUG_NR_PUCCH_TX
@@ -106,18 +106,19 @@ void nr_generate_pucch0(c16_t **txdataF,
 #endif
     c16_t *txdataFptr = txdataF[0] + l2 * frame_parms->ofdm_symbol_size;
     const int32_t amp = amp16;
+    // TS 38.211, 6.3.2.2.1: use hop index 0 throughout a non-hopping PUCCH.
+    const unsigned group = u[pucch_pdu->freq_hop_flag ? l : 0];
     for (int n=0; n<12; n++) {
       const c16_t angle = {lround(32767 * cos(alpha * n)), lround(32767 * sin(alpha * n))};
-      const c16_t table = {table_5_2_2_2_2_Re[u[l]][n], table_5_2_2_2_2_Im[u[l]][n]};
+      const c16_t table = {table_5_2_2_2_2_Re[group][n], table_5_2_2_2_2_Im[group][n]};
       txdataFptr[re_offset] = c16mulRealShift(c16mulShift(angle, table, 15), amp, 15);
 #ifdef DEBUG_NR_PUCCH_TX
       printf(
-          "\t [nr_generate_pucch0] mapping to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d \tfirst_carrier_offset=%d "
+          "\t [nr_generate_pucch0] mapping to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d "
           "\ttxptr(%u)=(x_n(l=%d,n=%d)=(%d,%d))\n",
           amp,
           frame_parms->ofdm_symbol_size,
           frame_parms->N_RB_DL,
-          frame_parms->first_carrier_offset,
           (l2 * frame_parms->ofdm_symbol_size) + re_offset,
           l2,
           n,
@@ -125,8 +126,6 @@ void nr_generate_pucch0(c16_t **txdataF,
           txdataFptr[re_offset].i);
 #endif
       re_offset++;
-      if (re_offset>= frame_parms->ofdm_symbol_size) 
-        re_offset-=frame_parms->ofdm_symbol_size;
     }
   }
 }
@@ -407,37 +406,14 @@ void nr_generate_pucch1(c16_t **txdataF,
       startingPRB = pucch_pdu->second_hop_prb + pucch_pdu->bwp_start;
     }
 
-    if ((startingPRB < (frame_parms->N_RB_DL>>1)) && ((frame_parms->N_RB_DL & 1) == 0)) { // if number RBs in bandwidth is even and current PRB is lower band
-      re_offset = ((l+startingSymbolIndex)*frame_parms->ofdm_symbol_size) + (12*startingPRB) + frame_parms->first_carrier_offset;
-    }
+    re_offset = (l + startingSymbolIndex) * frame_parms->ofdm_symbol_size + NR_NB_SC_PER_RB * startingPRB;
 
-    if ((startingPRB >= (frame_parms->N_RB_DL>>1)) && ((frame_parms->N_RB_DL & 1) == 0)) { // if number RBs in bandwidth is even and current PRB is upper band
-      re_offset = ((l+startingSymbolIndex)*frame_parms->ofdm_symbol_size) + (12*(startingPRB-(frame_parms->N_RB_DL>>1)));
-    }
-
-    if ((startingPRB < (frame_parms->N_RB_DL>>1)) && ((frame_parms->N_RB_DL & 1) == 1)) { // if number RBs in bandwidth is odd  and current PRB is lower band
-      re_offset = ((l+startingSymbolIndex)*frame_parms->ofdm_symbol_size) + (12*startingPRB) + frame_parms->first_carrier_offset;
-    }
-
-    if ((startingPRB > (frame_parms->N_RB_DL>>1)) && ((frame_parms->N_RB_DL & 1) == 1)) { // if number RBs in bandwidth is odd  and current PRB is upper band
-      re_offset = ((l+startingSymbolIndex)*frame_parms->ofdm_symbol_size) + (12*(startingPRB-(frame_parms->N_RB_DL>>1))) + 6;
-    }
-
-    if ((startingPRB == (frame_parms->N_RB_DL>>1)) && ((frame_parms->N_RB_DL & 1) == 1)) { // if number RBs in bandwidth is odd  and current PRB contains DC
-      re_offset = ((l+startingSymbolIndex)*frame_parms->ofdm_symbol_size) + (12*startingPRB) + frame_parms->first_carrier_offset;
-    }
-
-    for (int n = 0; n < 12; n++) {
-      if ((n == 6) && (startingPRB == (frame_parms->N_RB_DL >> 1)) && ((frame_parms->N_RB_DL & 1) == 1)) {
-        // if number RBs in bandwidth is odd  and current PRB contains DC, we need to recalculate the offset when n=6 (for second half PRB)
-        re_offset = ((l+startingSymbolIndex)*frame_parms->ofdm_symbol_size);
-      }
-
+    for (int n = 0; n < NR_NB_SC_PER_RB; n++) {
       if (l%2 == 1) { // mapping PUCCH according to TS38.211 subclause 6.4.1.3.1
         txdataF[0][re_offset] = z[i + n];
 #ifdef DEBUG_NR_PUCCH_TX
-        printf("\t [nr_generate_pucch1] mapping PUCCH to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d \tfirst_carrier_offset=%d \tz_pucch[%d]=txptr(%u)=(x_n(l=%d,n=%d)=(%d,%d))\n",
-               amp, frame_parms->ofdm_symbol_size, frame_parms->N_RB_DL, frame_parms->first_carrier_offset, i + n, re_offset,
+        printf("\t [nr_generate_pucch1] mapping PUCCH to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d \tz_pucch[%d]=txptr(%u)=(x_n(l=%d,n=%d)=(%d,%d))\n",
+               amp, frame_parms->ofdm_symbol_size, frame_parms->N_RB_DL, i + n, re_offset,
                l, n, txdataF[0][re_offset].r, txdataF[0][re_offset].i);
 #endif
       }
@@ -445,13 +421,12 @@ void nr_generate_pucch1(c16_t **txdataF,
       if (l % 2 == 0) { // mapping DM-RS signal according to TS38.211 subclause 6.4.1.3.1
         txdataF[0][re_offset] = z_dmrs[i + n];
 #ifdef DEBUG_NR_PUCCH_TX
-        printf("\t [nr_generate_pucch1] mapping DM-RS to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d \tfirst_carrier_offset=%d \tz_dm-rs[%d]=txptr(%u)=(x_n(l=%d,n=%d)=(%d,%d))\n",
-               amp, frame_parms->ofdm_symbol_size, frame_parms->N_RB_DL, frame_parms->first_carrier_offset, i+n, re_offset,
+        printf("\t [nr_generate_pucch1] mapping DM-RS to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d \tz_dm-rs[%d]=txptr(%u)=(x_n(l=%d,n=%d)=(%d,%d))\n",
+               amp, frame_parms->ofdm_symbol_size, frame_parms->N_RB_DL, i+n, re_offset,
                l, n, txdataF[0][re_offset].r, txdataF[0][re_offset].i);
 #endif
-//      printf("gNb l=%d\ti=%d\treoffset=%d\tre=%d\tim=%d\n",l,i,re_offset,z_dmrs_re[i+n],z_dmrs_im[i+n]);
       }
-      
+
       re_offset++;
     }
 
@@ -537,9 +512,11 @@ static inline void nr_pucch2_3_4_scrambling(uint16_t M_bit, uint16_t rnti, uint1
 
 /*
  * Build a tiled pattern of N bits repeated to fill the required output words,
- * and write it into b[]. Tiling only covers ceil(E/64) word. N <= 32
+ * and write it into b[]. Tiling only covers ceil(E/64) words — no unnecessary
+ * computation or writes beyond what the caller will read.
+ * Requires 0 < N <= 32.
  */
-static inline void fill_pattern(uint64_t *b, uint64_t pattern, int N, uint16_t E)
+static inline void fill_pattern(uint64_t *b, uint32_t pattern, int N, uint16_t E)
 {
   int nwords = (E + 63) / 64;
   memset(b, 0, nwords * sizeof(uint64_t));
@@ -548,7 +525,7 @@ static inline void fill_pattern(uint64_t *b, uint64_t pattern, int N, uint16_t E
     int bit = k * N;
     int w = bit / 64;
     int shift = bit % 64;
-    b[w] |= pattern << shift;
+    b[w] |= (uint64_t)pattern << shift;
     if (shift > 0 && shift + N > 64 && w + 1 < nwords)
       b[w + 1] |= pattern >> (64 - shift);
   }
@@ -578,58 +555,10 @@ void nr_uci_encoding(uint64_t payload, uint8_t nr_bit, uint8_t nrofPRB, uint16_t
 #endif
 
   memset(b, 0, 8 * sizeof(uint64_t));
-  if (A == 1) {
-    uint8_t uci_bit = payload & 1;
-    if (Qm == 1) {
-      // N=1: repeat the single UCI bit
-      // b is already zeroed by memset, when uci_bit=0 we don't need to do anything
-      if (uci_bit)
-        for (int i = 0; i < (E + 63) / 64; i++)
-          b[i] = 0xFFFFFFFFFFFFFFFFULL;
-    } else {
-      // N=Qm: build one resolved symbol group per Table 5.3.3.2-1:
-      //   pos 0:  c0      (UCI bit)
-      //   pos 1:  y       -> b(i-1) = uci_bit
-      //   pos 2+: x       -> 1
-      // Resolved pattern: [uci_bit, uci_bit, 1, 1, ..., 1]
-      uint64_t pattern = uci_bit ? 0x3ULL : 0x0ULL; // bits 0 and 1
-      if (Qm > 2)
-        pattern |= ((1ULL << (Qm - 2)) - 1) << 2;   // bits 2..Qm-1 set to 1
-      fill_pattern(b, pattern, Qm, E);
-    }
-  } else if (A == 2) {
-    uint8_t c0 = (payload >> 0) & 1;
-    uint8_t c1 = (payload >> 1) & 1;
-    uint8_t c2 = c0 ^ c1;
-    if (Qm == 1) {
-      // N=3: base codeword [c0 c1 c2]
-      uint64_t pattern = (uint64_t)c0 | ((uint64_t)c1 << 1) | ((uint64_t)c2 << 2);
-      fill_pattern(b, pattern, 3, E);
-    } else {
-      // N=3*Qm: one full period per Table 5.3.3.2-1.
-      // Each group of Qm bits:
-      //   pos 0:   data bit (c0, c2, c1 for groups 0, 1, 2)
-      //   pos 1:   data bit (c1, c0, c2 for groups 0, 1, 2)
-      //   pos 2+:  x -> 1
-      // Note: Table 5.3.3.2-1 contains no y placeholders for A=2.
-      uint8_t data[3][2] = {{c0, c1}, {c2, c0}, {c1, c2}};
-      uint64_t pattern = 0;
-      for (int group = 0; group < 3; group++) {
-        int base = group * Qm;
-        if (data[group][0])
-          pattern |= (1ULL << (base + 0));
-        if (data[group][1])
-          pattern |= (1ULL << (base + 1));
-        for (int p = 2; p < Qm; p++)
-          pattern |= (1ULL << (base + p));            // x -> 1
-      }
-      fill_pattern(b, pattern, 3 * Qm, E);
-    }
-  } else if (A <= 11) {
-    // Small block encoder produces a 32-bit codeword (TS 38.212 subclause 5.3.3).
-    // Rate match by tiling the 32-bit codeword across E output bits.
-    uint64_t pattern = (uint32_t)encodeSmallBlock(payload, A);
-    fill_pattern(b, pattern, 32, E);
+  if (A < 12) {
+    uint32_t pattern = encodeSmallBlock(payload, A, Qm);
+    int N = A == 1 ? Qm : A == 2 ? 3 * Qm : 32;
+    fill_pattern(b, pattern, N, E);
   } else { // A >= 12
     // Polar encoder handles encoding and rate matching internally
     payload = reverse_bits(payload, A);
@@ -722,7 +651,7 @@ void nr_generate_pucch2(c16_t **txdataF,
   uint8_t  startingSymbolIndex = pucch_pdu->start_symbol_index;
   uint16_t startingPRB = pucch_pdu->prb_start + pucch_pdu->bwp_start;
 
-  for (int l=0; l<pucch_pdu->nr_of_symbols; l++) {
+  for (int l = 0; l < pucch_pdu->nr_of_symbols; l++) {
     // c_init calculation according to TS38.211 subclause
     uint64_t temp_x2 = 1ll << 17;
     temp_x2 *= 14UL * nr_slot_tx + l + startingSymbolIndex + 1;
@@ -732,71 +661,58 @@ void nr_generate_pucch2(c16_t **txdataF,
     uint32_t m = (startingPRB * NR_PUCCH_DMRS_RB * DMRS_MOD_ORDER) % 32;
     const int seq_sz = ((startingPRB + pucch_pdu->prb_size) * NR_PUCCH_DMRS_RB * DMRS_MOD_ORDER + 31) / 32;
     uint32_t *seq = gold_cache(temp_x2, seq_sz);
-    for (int rb=0; rb<pucch_pdu->prb_size; rb++) {
-      const bool nb_rb_is_even = !(frame_parms->N_RB_DL & 1);
-      const int halfRBs = frame_parms->N_RB_DL / 2;
+    int symbol_offset = (l + startingSymbolIndex) * frame_parms->ofdm_symbol_size;
+    for (int rb = 0; rb < pucch_pdu->prb_size; rb++) {
       const int baseRB = rb + startingPRB;
-      int re_offset = (l + startingSymbolIndex) * frame_parms->ofdm_symbol_size + NR_NB_SC_PER_RB * baseRB;
-      if (baseRB > halfRBs)
-        re_offset -= (nb_rb_is_even) ? (halfRBs * NR_NB_SC_PER_RB) : (halfRBs * NR_NB_SC_PER_RB + 6);
-      else
-        re_offset += frame_parms->first_carrier_offset;
-
+      int re_offset = NR_NB_SC_PER_RB * baseRB;
       int k=0;
 #ifdef DEBUG_NR_PUCCH_TX
       int kk=0;
 #endif
 
-      for (int n=0; n<12; n++) {
-        if (n == 6 && baseRB == halfRBs && !nb_rb_is_even) {
-          // if number RBs in bandwidth is odd  and current PRB contains DC, we need to recalculate the offset when n=6 (for second half PRB)
-          re_offset = ((l+startingSymbolIndex)*frame_parms->ofdm_symbol_size);
-        }
+      for (int n = 0; n < 12; n++) {
 
-        if (n%3 != 1) { // mapping PUCCH according to TS38.211 subclause 6.3.2.5.3
-          txdataF[0][re_offset] = d[outSample + k];
+        if (n % 3 != 1) { // mapping PUCCH according to TS38.211 subclause 6.3.2.5.3
+          txdataF[0][re_offset + symbol_offset] = d[outSample + k];
 #ifdef DEBUG_NR_PUCCH_TX
           printf(
               "\t [nr_generate_pucch2] (n=%d) mapping PUCCH to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d "
-              "\tfirst_carrier_offset=%d \tz_pucch[%d]=txptr(%d)=(x_n(l=%d,n=%d)=(%d,%d))\n",
+              "\tz_pucch[%d]=txptr(%d)=(x_n(l=%d,n=%d)=(%d,%d))\n",
               n,
               amp,
               frame_parms->ofdm_symbol_size,
               frame_parms->N_RB_DL,
-              frame_parms->first_carrier_offset,
               k,
               re_offset,
               l,
               n,
-              txdataF[0][re_offset].r,
-              txdataF[0][re_offset].i);
+              txdataF[0][re_offset + symbol_offset].r,
+              txdataF[0][re_offset + symbol_offset].i);
 #endif
           k++;
         }
 
-        if (n%3 == 1) { // mapping DM-RS signal according to TS38.211 subclause 6.4.1.3.2
-          txdataF[0][re_offset].r = (int16_t)(baseVal * (1 - (2 * ((uint8_t)((seq[idxGold] >> (m)) & 1)))));
-          txdataF[0][re_offset].i = (int16_t)(baseVal * (1 - (2 * ((uint8_t)((seq[idxGold] >> (m + 1)) & 1)))));
+        if (n % 3 == 1) { // mapping DM-RS signal according to TS38.211 subclause 6.4.1.3.2
+          txdataF[0][re_offset + symbol_offset].r = (int16_t)(baseVal * (1 - (2 * ((uint8_t)((seq[idxGold] >> (m)) & 1)))));
+          txdataF[0][re_offset + symbol_offset].i = (int16_t)(baseVal * (1 - (2 * ((uint8_t)((seq[idxGold] >> (m + 1)) & 1)))));
           m += 2;
 #ifdef DEBUG_NR_PUCCH_TX
           printf(
               "\t [nr_generate_pucch2] (n=%d) mapping DM-RS to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d "
-              "\tfirst_carrier_offset=%d \tz_dm-rs[%d]=txptr(%d)=(x_n(l=%d,n=%d)=(%d,%d))\n",
+              "\tz_dm-rs[%d]=txptr(%d)=(x_n(l=%d,n=%d)=(%d,%d))\n",
               n,
               amp,
               frame_parms->ofdm_symbol_size,
               frame_parms->N_RB_DL,
-              frame_parms->first_carrier_offset,
               kk,
               re_offset,
               l,
               n,
-              txdataF[0][re_offset].r,
-              txdataF[0][re_offset].i);
+              txdataF[0][re_offset + symbol_offset].r,
+              txdataF[0][re_offset + symbol_offset].i);
           kk++;
 #endif
         }
-
         re_offset++;
       }
 
@@ -1174,65 +1090,23 @@ void nr_generate_pucch3_4(c16_t **txdataF,
     alpha = nr_cyclic_shift_hopping(pucch_pdu->hopping_id,m0,mcs,l,startingSymbolIndex,nr_slot_tx);
 
     for (int rb=0; rb<nrofPRB; rb++) {
-      const bool nb_rb_is_even = frame_parms->N_RB_DL & 1;
-      const int halfRBs = frame_parms->N_RB_DL / 2;
       const int baseRB = rb + startingPRB;
       if ((intraSlotFrequencyHopping == 1) && (l<floor(nrofSymbols/2))) { // intra-slot hopping enabled, we need to calculate new offset PRB
         startingPRB = startingPRB + pucch_pdu->second_hop_prb;
       }
-      re_offset = ((l + startingSymbolIndex) * frame_parms->ofdm_symbol_size);
-      //startingPRB = startingPRB + rb;
-      if (nb_rb_is_even) {
-        if (baseRB < halfRBs) { // if number RBs in bandwidth is even and current PRB is lower band
-          re_offset += 12 * baseRB + frame_parms->first_carrier_offset;
-#ifdef DEBUG_NR_PUCCH_TX
-        printf("1   ");
-#endif
-        }
-
-        else { // if number RBs in bandwidth is even and current PRB is upper band
-          re_offset += 12 * (baseRB - halfRBs);
-#ifdef DEBUG_NR_PUCCH_TX
-        printf("2   ");
-#endif
-        }
-      } else {
-        if (baseRB < halfRBs) { // if number RBs in bandwidth is odd  and current PRB is lower band
-          re_offset += 12 * baseRB + frame_parms->first_carrier_offset;
-#ifdef DEBUG_NR_PUCCH_TX
-        printf("3   ");
-#endif
-        } else if (baseRB > halfRBs) { // if number RBs in bandwidth is odd  and current PRB is upper band
-          re_offset += 12 * (baseRB - halfRBs) + 6;
-#ifdef DEBUG_NR_PUCCH_TX
-        printf("4   ");
-#endif
-        } else { // if number RBs in bandwidth is odd  and current PRB contains DC
-          re_offset += 12 * baseRB + frame_parms->first_carrier_offset;
-#ifdef DEBUG_NR_PUCCH_TX
-        printf("5   ");
-#endif
-        }
-      }
+      re_offset = (l + startingSymbolIndex) * frame_parms->ofdm_symbol_size + NR_NB_SC_PER_RB * baseRB;
 
 #ifdef DEBUG_NR_PUCCH_TX
       printf("re_offset=%u,baseRB=%d\n", re_offset, baseRB);
 #endif
 
-      //txptr = &txdataF[0][re_offset];
-      for (int n=0; n<12; n++) {
-        if ((n == 6) && baseRB == halfRBs && !nb_rb_is_even) {
-          // if number RBs in bandwidth is odd  and current PRB contains DC, we need to recalculate the offset when n=6 (for second
-          // half PRB)
-          re_offset = ((l + startingSymbolIndex) * frame_parms->ofdm_symbol_size);
-        }
-
+      for (int n = 0; n < NR_NB_SC_PER_RB; n++) {
         if (table_6_4_1_3_3_2_1_dmrs_positions[nrofSymbols-4][l] == 0) { // mapping PUCCH according to TS38.211 subclause 6.3.2.5.3
           txdataF[0][re_offset] = z[n + k];
 #ifdef DEBUG_NR_PUCCH_TX
           printf(
               "\t [nr_generate_pucch3_4] (l=%d,rb=%d,n=%d,k=%d) mapping PUCCH to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d "
-              "\tfirst_carrier_offset=%d \tz_pucch[%d]=txptr(%u)=(z(l=%d,n=%d)=(%d,%d))\n",
+              "\tz_pucch[%d]=txptr(%u)=(z(l=%d,n=%d)=(%d,%d))\n",
               l,
               rb,
               n,
@@ -1240,7 +1114,6 @@ void nr_generate_pucch3_4(c16_t **txdataF,
               amp,
               frame_parms->ofdm_symbol_size,
               frame_parms->N_RB_DL,
-              frame_parms->first_carrier_offset,
               n + k,
               re_offset,
               l,
@@ -1255,7 +1128,7 @@ void nr_generate_pucch3_4(c16_t **txdataF,
 #ifdef DEBUG_NR_PUCCH_TX
           printf(
               "\t [nr_generate_pucch3_4] (l=%d,rb=%d,n=%d,j=%d) mapping DM-RS to RE \t amp=%d \tofdm_symbol_size=%d \tN_RB_DL=%d "
-              "\tfirst_carrier_offset=%d \tz_dm-rs[%d]=txptr(%u)=(r_u_v(l=%d,n=%d)=(%d,%d))\n",
+              "\tz_dm-rs[%d]=txptr(%u)=(r_u_v(l=%d,n=%d)=(%d,%d))\n",
               l,
               rb,
               n,
@@ -1263,7 +1136,6 @@ void nr_generate_pucch3_4(c16_t **txdataF,
               amp,
               frame_parms->ofdm_symbol_size,
               frame_parms->N_RB_DL,
-              frame_parms->first_carrier_offset,
               n + j,
               re_offset,
               l,

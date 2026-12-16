@@ -3,6 +3,7 @@
  */
 
 #include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
+#include "executables/nr-uesoftmodem.h"
 
 void fix_ntn_epoch_hfn(PHY_VARS_NR_UE *UE, int hfn, int frame)
 {
@@ -77,8 +78,7 @@ void apply_ntn_timing_advance_and_doppler(PHY_VARS_NR_UE *UE, const NR_DL_FRAME_
     vel_sat = vel_sat_0;
   }
 
-  position_t pos_ue = {0};
-  get_position_coordinates(UE->Mod_id, &pos_ue);
+  const position_t pos_ue = UE->position;
 
   // calculate directional vector from SAT to UE
   const position_t dir_sat_ue = {pos_ue.X - pos_sat.X, pos_ue.Y - pos_sat.Y, pos_ue.Z - pos_sat.Z};
@@ -149,7 +149,7 @@ void apply_ntn_config(PHY_VARS_NR_UE *UE,
   const int mu = fp->numerology_index;
   const int koffset = ntn_config_params->cell_specific_k_offset;
 
-  *duration_rx_to_tx = NR_UE_CAPABILITY_SLOT_RX_TO_TX + (koffset << mu);
+  *duration_rx_to_tx = get_nrUE_params()->ue_capability_rx2tx + (koffset << mu);
   if (koffset > *ntn_koffset)
     *timing_advance += get_samples_slot_duration(fp, slot_rx, (koffset - *ntn_koffset) << mu);
   else if (koffset < *ntn_koffset)

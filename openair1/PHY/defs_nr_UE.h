@@ -16,17 +16,11 @@
 #endif
 
 #include "defs_nr_common.h"
-#include "CODING/nrPolar_tools/nr_polar_pbch_defs.h"
 #include "PHY/defs_nr_sl_UE.h"
 #include "openair1/PHY/nr_phy_common/inc/nr_ue_phy_meas.h"
 #include "common/utils/threadPool/task_ans.h"
-#include <stdio.h>
-#include <stdlib.h>
 #include <malloc.h>
-#include <string.h>
-#include <math.h>
 #include "fapi_nr_ue_interface.h"
-#include "assertions.h"
 #include "common/utils/barrier/barrier.h"
 #include "common/utils/actor/actor.h"
 //#include "openair1/SCHED_NR_UE/defs.h"
@@ -75,7 +69,7 @@
 #endif
 
 #include <pthread.h>
-#include "NR_IF_Module.h"
+#include "NR_UE_PHY_INTERFACE/NR_IF_Module.h"
 
 /// Context data structure for gNB subframe processing
 typedef struct {
@@ -90,6 +84,7 @@ typedef struct {
 #define NEIGHBOR_CELL_MAX_CONSECUTIVE_FAILURES 10
 
 typedef struct {
+  int ssb_slot;
   int pss_search_start;
   int pss_search_length;
   uint32_t ssb_rsrp;
@@ -153,7 +148,10 @@ typedef struct {
 
   /// Info about neighboring cells to perform the measurements
   neighboring_cell_info_t neighboring_cell_info[NUMBER_OF_NEIGHBORING_CELLS_MAX];
-  bool meas_request_pending;
+  _Atomic(bool) meas_request_pending;
+  _Atomic(bool) search_new_cells_pending;
+  int last_blind_slot;
+  int last_slot;
 } PHY_NR_MEASUREMENTS;
 
 typedef struct {
@@ -207,7 +205,6 @@ typedef struct {
 #define PBCH_A 24
 
 typedef struct {
-  int16_t amp;
   bool active;
   int num_prach_slots;
   fapi_nr_ul_config_prach_pdu prach_pdu;
@@ -369,7 +366,6 @@ typedef struct PHY_VARS_NR_UE_s {
   int dlsch_received[NUMBER_OF_CONNECTED_gNB_MAX];
   int dlsch_received_last[NUMBER_OF_CONNECTED_gNB_MAX];
   int dlsch_fer[NUMBER_OF_CONNECTED_gNB_MAX];
-  uint8_t init_sync_frame;
   /// temporary offset during cell search prior to MIB decoding
   int ssb_offset;
   uint16_t symbol_offset; /// offset in terms of symbols for detected ssb in sync
@@ -382,15 +378,18 @@ typedef struct PHY_VARS_NR_UE_s {
   double freq_off_acc; /// accumulated DL frequency error (for PI controller)
   double dl_Doppler_shift; /// calculated DL Doppler shift
   double ul_Doppler_shift; /// calculated UL Doppler shift
+  int disable_blind_search; /// flag disabling the blind search for UE searches by neighboring cells
 
   /// Timing Advance updates variables
   /// Timing advance update computed from the TA command signalled from gNB
   int timing_advance; /// corresponds to N_TA
   int timing_advance_ntn; /// corresponds to N_common_TA_adj + N_UE_TA_adj
+  position_t position; /// configured UE position in ECEF coordinates, in metres
   int N_TA_offset; ///timing offset used in TDD
   int ta_frame;
   int ta_slot;
   int ta_command;
+  bool ta_command_is_rar; /// Pending TA command originated from a Random Access Response
 
   /// Flag to initialize averaging of PHY measurements
   int init_averaging;
@@ -438,20 +437,23 @@ typedef struct PHY_VARS_NR_UE_s {
   // Sidelink parameters
   sl_nr_sidelink_mode_t sl_mode;
   sl_nr_ue_phy_params_t SL_UE_PHY_PARAMS;
-  Actor_t sync_actor;
-  Actor_t *dl_actors;
-  Actor_t *ul_actors;
   pthread_t main_thread;
   pthread_t stat_thread;
   // Per-DL-actor pre-allocated PDSCH scratch buffers (one set per actor to avoid races)
   struct pdsch_scratch_s {
-    c16_t   *rxdataF_comp;          // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS][pdsch_buf_size_max]
-    c16_t   *dl_ch_mag;             // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS][pdsch_buf_size_max]
-    c16_t   *dl_ch_magb;            // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS][pdsch_buf_size_max]
-    c16_t   *dl_ch_magr;            // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS][pdsch_buf_size_max]
-    c16_t   *rho_dl;                // [NR_SYMBOLS_PER_SLOT][NR_MAX_NB_LAYERS*NR_MAX_NB_LAYERS][pdsch_buf_size_max]
+    // 1-symbol-wide: channel compensation writes into these and LLR+demapping consumes
+    // them within the same nr_rx_pdsch() call, so no per-symbol slot-wide storage is kept.
+    c16_t   *rxdataF_comp;          // [max_layers][pdsch_buf_size_max]
+    c16_t   *dl_ch_mag;             // [max_layers][pdsch_buf_size_max]
+    c16_t   *dl_ch_magb;            // [max_layers][pdsch_buf_size_max]
+    c16_t   *dl_ch_magr;            // [max_layers][pdsch_buf_size_max]
+    c16_t   *rho_dl;                // [max_layers*max_layers][pdsch_buf_size_max], only allocated when do_ml is set
     int32_t *pdsch_dl_ch_estimates; // [nb_antennas_rx*NR_MAX_NB_LAYERS][pdsch_est_size]
     int16_t *llr[2];               // [2 codewords][llr_buf_max]
+#ifdef LDPC_CUDA
+    // gpu mapped version (gpuHostGetDevicePointer), typically the same for Jetson/GH/GB
+    int16_t *llr_dev[2];
+#endif
     uint32_t pdsch_buf_size_max;
     uint32_t pdsch_est_size;
     uint32_t llr_buf_max;
@@ -482,7 +484,6 @@ typedef struct {
 typedef struct {
   bool cell_detected;
   int rx_offset;
-  int frame_id;
 } nr_initial_sync_t;
 
 typedef struct {
@@ -493,7 +494,6 @@ typedef struct {
   int rxdata_sz;
   NR_DL_FRAME_PARMS *fp;
   UE_nr_rxtx_proc_t *proc;
-  int nFrames;
   int halfFrameBit;
   int symbolOffset;
   int ssbIndex;
@@ -520,7 +520,6 @@ typedef struct {
 typedef struct {
   bool success;
   int nid_cell; // detected PCI
-  int32_t metric; // SSS detection metric
   int freq_offset; // SSS frequency offset estimate
   int phase; // SSS phase
 } sss_detection_result_t;
@@ -536,7 +535,6 @@ typedef struct {
   uint ofdm_offset_divisor;
   int nb_antennas_rx;
   int symbols_per_slot;
-  int first_carrier_offset;
   int N_RB_DL;
   uint32_t rxdata_size;
   c16_t **rxdata;
@@ -546,7 +544,8 @@ typedef struct {
   int subcarrier_spacing;
   int samples_per_slot_wCP;
   int target_nid_cell; // -1 for blind search, specific PCI for targeted search
-  int exclude_nid_cell; // -1 for no exclusion, or serving cell PCI to exclude
+  const uint16_t *exclude_nid_cells; // PCIs to exclude (serving cell + already discovered neighboring cells)
+  int num_exclude_nid_cells; // Number of PCIs in exclude_nid_cells array
   bool apply_freq_offset; // whether to compensate frequency offset
   bool fo_flag; // frequency offset estimation flag for pss_synchro_nr()
   void *rxdataF; // Pre-allocated rxdataF buffer
@@ -589,6 +588,7 @@ typedef struct nr_rxtx_thread_data_s {
   nr_phy_data_t phy_data;
   dynamic_barrier_t* next_barrier;
   uint64_t absolute_deadline_us;
+  Actor_t *ul_actors;
 } nr_rxtx_thread_data_t;
 
 typedef struct LDPCDecode_ue_s {
@@ -608,8 +608,6 @@ typedef struct LDPCDecode_ue_s {
   int offset;
   int Tbslbrm;
   int decodeIterations;
-  time_stats_t ts_deinterleave;
-  time_stats_t ts_rate_unmatch;
   time_stats_t ts_ldpc_decode;
   task_ans_t *ans;
 } ldpcDecode_ue_t;

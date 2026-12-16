@@ -12,6 +12,18 @@ add_dependencies(tests benchmark_rotate_vector)
 add_test(NAME benchmark_rotate_vector
   COMMAND ./benchmark_rotate_vector)
 
+add_executable(test_rotate_add_cpx_vector test_rotate_add_cpx_vector.cpp)
+target_link_libraries(test_rotate_add_cpx_vector PRIVATE GTest::gtest benchmark::benchmark UTIL PHY_NR)
+add_dependencies(tests test_rotate_add_cpx_vector)
+add_test(NAME test_rotate_add_cpx_vector
+  COMMAND ./test_rotate_add_cpx_vector)
+
+add_executable(benchmark_dot_product benchmark_dot_product.cpp)
+target_link_libraries(benchmark_dot_product PRIVATE benchmark::benchmark UTIL PHY_NR)
+add_dependencies(tests benchmark_dot_product)
+add_test(NAME benchmark_dot_product
+  COMMAND ./benchmark_dot_product)
+
 add_executable(test_log2_approx test_log2_approx.cpp ../log2_approx.c)
 target_link_libraries(test_log2_approx PRIVATE GTest::gtest LOG minimal_lib)
 add_dependencies(tests test_log2_approx)
@@ -24,6 +36,13 @@ add_dependencies(tests dft_test)
 add_dependencies(dft_test dfts) # trigger build of dfts (shared lib for DFT)
 add_test(NAME dft_test COMMAND ./dft_test)
 set_tests_properties(dft_test PROPERTIES ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}")
+
+add_executable(test_dft_saturation test_dft_saturation.c ../dfts_load.c)
+target_link_libraries(test_dft_saturation minimal_lib shlib_loader m)
+add_dependencies(tests test_dft_saturation)
+add_dependencies(test_dft_saturation dfts)
+add_test(NAME test_dft_saturation COMMAND ./test_dft_saturation)
+set_tests_properties(test_dft_saturation PROPERTIES ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}")
 
 add_executable(test_vector_op test_vector_op.cpp)
 target_link_libraries(test_vector_op PRIVATE LOG minimal_lib)
@@ -49,6 +68,9 @@ target_link_libraries(benchmark_channel_pipeline PRIVATE UTIL SIMU PHY_COMMON LO
 add_executable(test_channel_pipeline test_channel_pipeline.cpp test_channel_pipeline_tools.c)
 target_link_libraries(test_channel_pipeline PRIVATE UTIL SIMU PHY_COMMON LOG CONFIG_LIB shlib_loader m channel_pipeline GTest::gtest thread-pool)
 
+add_executable(accuracy_test_gpu_optimized_pipeline accuracy_test_gpu_optimized_pipeline.cpp test_channel_pipeline_tools.c)
+target_link_libraries(accuracy_test_gpu_optimized_pipeline PRIVATE UTIL SIMU PHY_COMMON LOG CONFIG_LIB shlib_loader m channel_pipeline GTest::gtest thread-pool)
+
 if (ENABLE_CHANNEL_SIM_CUDA)
   target_compile_definitions(test_channel_pipeline PRIVATE CHANNEL_SIM_CUDA)
   add_dependencies(tests test_channel_pipeline)
@@ -59,6 +81,11 @@ if (ENABLE_CHANNEL_SIM_CUDA)
   add_dependencies(tests benchmark_channel_pipeline)
   add_test(NAME benchmark_channel_pipeline COMMAND benchmark_channel_pipeline)
   set_tests_properties(benchmark_channel_pipeline PROPERTIES LABELS "cuda")
+
+  target_compile_definitions(accuracy_test_gpu_optimized_pipeline PRIVATE CHANNEL_SIM_CUDA)
+  add_dependencies(tests accuracy_test_gpu_optimized_pipeline)
+  add_test(NAME accuracy_test_gpu_optimized_pipeline COMMAND accuracy_test_gpu_optimized_pipeline)
+  set_tests_properties(accuracy_test_gpu_optimized_pipeline PROPERTIES LABELS "cuda")
 endif()
 
 if (ENABLE_CHANNEL_SIM_CUDA)
