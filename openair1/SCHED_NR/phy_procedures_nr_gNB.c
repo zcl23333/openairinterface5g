@@ -238,7 +238,6 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const n
 
   /* the SSB was written to txdataF[ant_port] above, so rotate that port -- not port 0 */
   c16_t *ssb_txdataF[] = {txdataF[ant_port]};
-  apply_nr_rotation_TX_masked(fp, ssb_txdataF, 1, fp->symbol_rotation[0], slot, &local_phase_comp_prb_mask[0][0], prb_mask_words);
 }
 
 // clearing beam information to be provided to RU for all slots (DL and UL)
@@ -320,13 +319,6 @@ static void nr_generate_csi_rs_gNB(PHY_VARS_gNB *gNB, int slot, const nfapi_nr_d
     }
   }
 
-  apply_nr_rotation_TX_masked(&gNB->frame_parms,
-                              gNB->common_vars.txdataF,
-                              min(mapping_parms.ports, gNB->gNB_config.carrier_config.num_tx_ant.value),
-                              gNB->frame_parms.symbol_rotation[0],
-                              slot,
-                              &local_phase_comp_prb_mask[0][0],
-                              prb_mask_words);
 }
 
 static void nr_generate_prs_gNB(PHY_VARS_gNB *gNB, int slot, int slot_prs, prs_config_t *prs_config, int prb_mask_words)
@@ -343,7 +335,6 @@ static void nr_generate_prs_gNB(PHY_VARS_gNB *gNB, int slot, int slot_prs, prs_c
     mark_prb_range(&local_phase_comp_prb_mask[0][0], prb_mask_words, symbol, prs_config->RBOffset, prs_config->NumRB);
 
   c16_t *prs_txdataF[] = {gNB->common_vars.txdataF[0]};
-  apply_nr_rotation_TX_masked(fp, prs_txdataF, 1, fp->symbol_rotation[0], slot, &local_phase_comp_prb_mask[0][0], prb_mask_words);
 }
 
 
@@ -435,7 +426,21 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
     nr_generate_pdsch(gNB, num_pdsch, gNB->dlsch, frame, slot);
   }
 
+  //apply the OFDM symbol rotation here  [graft] restored: our baseline did one
+  //global pass; upstream rotates SSB/CSI/PRS per PRB inside their generators
+  //(disabled above) and relies on nr_generate_pdsch() doing the same -- our K3
+  //nr_dlsch.c does not, so PDSCH was leaving the gNB un-rotated (SIB1 undecodable).
+  start_meas(&gNB->phase_comp_stats);
   for (int aa = 0; aa < fp->nb_antennas_tx; aa++) {
+    if (gNB->phase_comp) {
+      apply_nr_rotation_TX(fp,
+                           gNB->common_vars.txdataF[aa],
+                           fp->symbol_rotation[0],
+                           slot,
+                           fp->N_RB_DL,
+                           0,
+                           fp->Ncp == NR_EXTENDED ? 12 : 14);
+    }
     T(T_GNB_PHY_DL_OUTPUT_SIGNAL,
       T_INT(0),
       T_INT(frame),
