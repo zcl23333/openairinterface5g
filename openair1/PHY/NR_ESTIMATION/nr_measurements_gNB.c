@@ -120,7 +120,7 @@ void dump_nr_I0_stats(FILE *fd, PHY_VARS_gNB *gNB)
       fprintf(fd, "%d.", gNB->measurements.n0_subband_power_avg_perANT_dB[aarx]);
     fprintf(fd, ")");
   }
-  fprintf(fd, "\nPRACH I0 = %d.%d dB\n", gNB->measurements.prach_I0 / 10, gNB->measurements.prach_I0 % 10);
+  fprintf(fd, "\nPRACH I0 = %.1f dB\n", gNB->measurements.prach_I0 / 10.0);
 }
 
 /* [k3-fast] The interference estimate is refreshed every K3_I0_EVERY-th UL slot on

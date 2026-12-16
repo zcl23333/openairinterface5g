@@ -192,7 +192,7 @@ static void rx_func(processingData_L1_t *info)
     UL_INFO_p->frame = frame_rx;
     UL_INFO_p->slot = slot_rx;
     UL_INFO_p->module_id = gNB->Mod_id;
-    UL_INFO_p->CC_id = gNB->CC_id;
+    UL_INFO_p->CC_id = 0;
     UL_INFO_p->rach_ind.pdu_list = UL_INFO_p->prach_pdu_indication_list;
     UL_INFO_p->rach_ind.number_of_pdus = 0;
     prach_item_t p; /* [ring-release-early] drained below, after the RX ring is freed */

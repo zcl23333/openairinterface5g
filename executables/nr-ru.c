@@ -951,7 +951,7 @@ void set_function_spec_param(RU_t *ru)
 
     case REMOTE_IF4p5:
       ru->feprx = NULL; // DFTs
-      ru->feptx_prec = nr_feptx_prec; // Precoding operation
+      ru->feptx_prec = NULL; // upstream dropped nr_feptx_prec
       ru->feptx_ofdm = NULL; // no OFDM mod
       ru->fh_south_in = NULL;
       ru->fh_south_out = NULL;
