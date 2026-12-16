@@ -83,7 +83,7 @@ static inline NRLB_VI NRLB_NAME(nrlbw_z42d32)(NRLB_VI z16)
   return NRLB_NAME(nrlbw_pack32)(lo, hi);
 }
 
-// ZF-seed nearest-level centers for 16 REs (int16 out). The 2x2 solve is done in
+// MMSE-seed nearest-level centers for 16 REs (int16 out). The 2x2 solve is done in
 // FLOAT, which is robust to the wide per-RE dynamic range of real channels (TDL
 // deep fades) where any fixed int pre-shift either loses precision or underflows.
 // Also emits dirImask/dirQmask: int16 mask, all-ones where the seed lies on the
@@ -117,6 +117,8 @@ static inline void NRLB_NAME(nrlbw_seed)(NRLB_VI z1r16,
                                          NRLB_VI ri16,
                                          NRLB_VI cm0_16,
                                          NRLB_VI cm1_16,
+                                         NRLB_VF lam,
+                                         NRLB_VF epsh,
                                          NRLB_VI *centerI,
                                          NRLB_VI *centerQ,
                                          NRLB_VI *dirImask,
@@ -139,18 +141,20 @@ static inline void NRLB_NAME(nrlbw_seed)(NRLB_VI z1r16,
         NRLB_MM(cvtepi32_ps)(NRLB_MM(srai_epi32)(NRLB_MM(mullo_epi32)(NRLB_NAME(nrlbw_widen)(cm0_16, h), SQRT42_OVER4), 14));
     const NRLB_VF Pp1 =
         NRLB_MM(cvtepi32_ps)(NRLB_MM(srai_epi32)(NRLB_MM(mullo_epi32)(NRLB_NAME(nrlbw_widen)(cm1_16, h), SQRT42_OVER4), 14));
-    // ZF 2x2 solve (float): x_hat1 = ((Pp1) z1 - rho z2) / det,  det = Pp0 Pp1 - |rho|^2
-    NRLB_VF det = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp0, Pp1), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, rr), NRLB_MM(mul_ps)(ri, ri)));
+    // unbiased MMSE seed: ZF with Pp1 -> Pp1 + lambda_eff, lambda_eff = lambda + eps (Pp0 + Pp1) / 2 (noise + CSI error)
+    const NRLB_VF Pp1s = NRLB_MM(add_ps)(NRLB_MM(add_ps)(Pp1, lam), NRLB_MM(mul_ps)(epsh, NRLB_MM(add_ps)(Pp0, Pp1)));
+    // 2x2 solve (float): x_hat1 = ((Pp1 + lambda) z1 - rho z2) / det,  det = Pp0 (Pp1 + lambda) - |rho|^2
+    NRLB_VF det = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp0, Pp1s), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, rr), NRLB_MM(mul_ps)(ri, ri)));
     det = NRLB_MM(max_ps)(det, ONE); // guard near-singular (high correlation)
     const NRLB_VF numr =
-        NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp1, z1r), NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(rr, z2r), NRLB_MM(mul_ps)(ri, z2i)));
+        NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp1s, z1r), NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(rr, z2r), NRLB_MM(mul_ps)(ri, z2i)));
     const NRLB_VF numi =
-        NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp1, z1i), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, z2i), NRLB_MM(mul_ps)(ri, z2r)));
+        NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp1s, z1i), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, z2i), NRLB_MM(mul_ps)(ri, z2r)));
     // soft level estimate est = x_hat1 * sqrt(42)  (~ +-1..7)
     const NRLB_VF estI = NRLB_MM(mul_ps)(NRLB_MM(div_ps)(numr, det), SQRT42);
     const NRLB_VF estQ = NRLB_MM(mul_ps)(NRLB_MM(div_ps)(numi, det), SQRT42);
-    // graded per-axis PAM-8 LLRs from the soft estimate (g = 0.5*Peff/42, Peff = det/Pp1)
-    const NRLB_VF glin = NRLB_MM(mul_ps)(NRLB_MM(set1_ps)(0.5f / 42.0f), NRLB_MM(div_ps)(det, NRLB_MM(max_ps)(Pp1, ONE)));
+    // graded per-axis PAM-8 LLRs from the soft estimate (g = 0.5*Peff/42, Peff = det/(Pp1 + lambda), the post-MMSE energy)
+    const NRLB_VF glin = NRLB_MM(mul_ps)(NRLB_MM(set1_ps)(0.5f / 42.0f), NRLB_MM(div_ps)(det, NRLB_MM(max_ps)(Pp1s, ONE)));
     NRLB_VF aI3[3], aQ3[3];
     NRLB_NAME(nrlbw_axis_llr64)(estI, glin, aI3);
     NRLB_NAME(nrlbw_axis_llr64)(estQ, glin, aQ3);
@@ -224,8 +228,10 @@ void NRLB_NAME(nr_qam64_llr_2layer_lbest_q15_simd)(c16_t *stream0_in,
                                                    int16_t *stream0_out,
                                                    c16_t *rho01,
                                                    uint32_t length,
-                                                   int pattern)
+                                                   int pattern,
+                                                   float lambda)
 {
+  const NRLB_VF lam = NRLB_MM(set1_ps)(lambda), epsh = NRLB_MM(set1_ps)(0.5f * NR_2LAYER_CSI_EPS);
   const NRLB_VI SENT = NRLB_MM(set1_epi16)(NR_LBEST_SIMD16_SENT);
   const NRLB_VI FLOORM = NRLB_MM(set1_epi16)(-32000); // keep real metrics above SENT
   const NRLB_VI V1 = NRLB_MM(set1_epi16)(1), V4 = NRLB_MM(set1_epi16)(4);
@@ -250,7 +256,7 @@ void NRLB_NAME(nr_qam64_llr_2layer_lbest_q15_simd)(c16_t *stream0_in,
     NRLB_NAME(nrlbw_load)(&ch_mag_i[re], &cm1, &dummy);
 
     NRLB_VI centerI, centerQ, dirImask, dirQmask, axisLLR[6];
-    NRLB_NAME(nrlbw_seed)(z1r, z1i, z2r, z2i, rr, ri, cm0, cm1, &centerI, &centerQ, &dirImask, &dirQmask, axisLLR);
+    NRLB_NAME(nrlbw_seed)(z1r, z1i, z2r, z2i, rr, ri, cm0, cm1, lam, epsh, &centerI, &centerQ, &dirImask, &dirQmask, axisLLR);
     (void)dirImask;
     (void)dirQmask;
 
@@ -388,7 +394,8 @@ void NRLB_NAME(nr_qam64_llr_2layer_lbest_q15_simd)(c16_t *stream0_in,
                                   &stream0_out[re * 6],
                                   &rho01[re],
                                   length - re,
-                                  9);
+                                  9,
+                                  lambda);
 }
 
 #undef NR_LBEST_METRIC16
@@ -467,6 +474,8 @@ static inline void NRLB_NAME(nrlbw_seed256)(NRLB_VI z1r16,
                                             NRLB_VI ri16,
                                             NRLB_VI cm0_16,
                                             NRLB_VI cm1_16,
+                                            NRLB_VF lam,
+                                            NRLB_VF epsh,
                                             NRLB_VI *centerI,
                                             NRLB_VI *centerQ,
                                             NRLB_VI *dirImask,
@@ -489,18 +498,20 @@ static inline void NRLB_NAME(nrlbw_seed256)(NRLB_VI z1r16,
         NRLB_MM(cvtepi32_ps)(NRLB_MM(srai_epi32)(NRLB_MM(mullo_epi32)(NRLB_NAME(nrlbw_widen)(cm0_16, h), SQRT170_OVER8), 14));
     const NRLB_VF Pp1 =
         NRLB_MM(cvtepi32_ps)(NRLB_MM(srai_epi32)(NRLB_MM(mullo_epi32)(NRLB_NAME(nrlbw_widen)(cm1_16, h), SQRT170_OVER8), 14));
-    // ZF 2x2 solve (float): x_hat1 = (Pp1*z1 - rho*z2) / det
-    NRLB_VF det = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp0, Pp1), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, rr), NRLB_MM(mul_ps)(ri, ri)));
+    // unbiased MMSE seed: ZF with Pp1 -> Pp1 + lambda_eff, lambda_eff = lambda + eps (Pp0 + Pp1) / 2 (noise + CSI error)
+    const NRLB_VF Pp1s = NRLB_MM(add_ps)(NRLB_MM(add_ps)(Pp1, lam), NRLB_MM(mul_ps)(epsh, NRLB_MM(add_ps)(Pp0, Pp1)));
+    // 2x2 solve (float): x_hat1 = ((Pp1 + lambda) z1 - rho z2) / det,  det = Pp0 (Pp1 + lambda) - |rho|^2
+    NRLB_VF det = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp0, Pp1s), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, rr), NRLB_MM(mul_ps)(ri, ri)));
     det = NRLB_MM(max_ps)(det, ONE);
     const NRLB_VF numr =
-        NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp1, z1r), NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(rr, z2r), NRLB_MM(mul_ps)(ri, z2i)));
+        NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp1s, z1r), NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(rr, z2r), NRLB_MM(mul_ps)(ri, z2i)));
     const NRLB_VF numi =
-        NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp1, z1i), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, z2i), NRLB_MM(mul_ps)(ri, z2r)));
+        NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(Pp1s, z1i), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, z2i), NRLB_MM(mul_ps)(ri, z2r)));
     // soft level estimate ~ +-1..15
     const NRLB_VF estI = NRLB_MM(mul_ps)(NRLB_MM(div_ps)(numr, det), SQRT170);
     const NRLB_VF estQ = NRLB_MM(mul_ps)(NRLB_MM(div_ps)(numi, det), SQRT170);
-    // graded per-axis PAM-16 LLRs from the soft estimate (g = 0.5*Peff/170, Peff = det/Pp1)
-    const NRLB_VF glin = NRLB_MM(mul_ps)(NRLB_MM(set1_ps)(0.5f / 170.0f), NRLB_MM(div_ps)(det, NRLB_MM(max_ps)(Pp1, ONE)));
+    // graded per-axis PAM-16 LLRs from the soft estimate (g = 0.5*Peff/170, Peff = det/(Pp1 + lambda), the post-MMSE energy)
+    const NRLB_VF glin = NRLB_MM(mul_ps)(NRLB_MM(set1_ps)(0.5f / 170.0f), NRLB_MM(div_ps)(det, NRLB_MM(max_ps)(Pp1s, ONE)));
     NRLB_VF aI4[4], aQ4[4];
     NRLB_NAME(nrlbw_axis_llr)(estI, glin, aI4);
     NRLB_NAME(nrlbw_axis_llr)(estQ, glin, aQ4);
@@ -564,8 +575,10 @@ void NRLB_NAME(nr_qam256_llr_2layer_lbest_q15_simd)(c16_t *stream0_in,
                                                     int16_t *stream0_out,
                                                     c16_t *rho01,
                                                     uint32_t length,
-                                                    int pattern)
+                                                    int pattern,
+                                                    float lambda)
 {
+  const NRLB_VF lam = NRLB_MM(set1_ps)(lambda), epsh = NRLB_MM(set1_ps)(0.5f * NR_2LAYER_CSI_EPS);
   const NRLB_VI SENT = NRLB_MM(set1_epi16)(NR_LBEST_SIMD16_SENT);
   const NRLB_VI FLOORM = NRLB_MM(set1_epi16)(-32000);
   const NRLB_VI V15 = NRLB_MM(set1_epi16)(15), Vm15 = NRLB_MM(set1_epi16)(-15);
@@ -601,7 +614,7 @@ void NRLB_NAME(nr_qam256_llr_2layer_lbest_q15_simd)(c16_t *stream0_in,
     NRLB_NAME(nrlbw_load)(&ch_mag_i[re], &cm1, &dummy);
 
     NRLB_VI centerI, centerQ, dirImask, dirQmask, axisLLR[8];
-    NRLB_NAME(nrlbw_seed256)(z1r, z1i, z2r, z2i, rr, ri, cm0, cm1, &centerI, &centerQ, &dirImask, &dirQmask, axisLLR);
+    NRLB_NAME(nrlbw_seed256)(z1r, z1i, z2r, z2i, rr, ri, cm0, cm1, lam, epsh, &centerI, &centerQ, &dirImask, &dirQmask, axisLLR);
     (void)dirImask;
     (void)dirQmask;
 
@@ -793,10 +806,9 @@ void NRLB_NAME(nr_qam256_llr_2layer_lbest_q15_simd)(c16_t *stream0_in,
                               friI[iQ]);
     }
 
-    // ~35-50% of these LLRs are |.|>=128 and clip at the int8 LDPC input; that is harmless: the
-    // float max-log ML on the same inputs, also clipped, has no BLER floor, and shifting the output
-    // down does not change BLER. The floor this kernel used to show was metric precision (fixed by
-    // the 1/4 scale, exact-ratio operands and the /16 slicer above).
+    // ~35-50% of these LLRs are |.|>=128 and clip at the int8 LDPC input; that is harmless. What is not
+    // is the 1/4-scale metric resolution: small-|LLR| bits take the wrong sign often enough to cost
+    // 0.2-1.4 dB (see nr_compute_ML_llr); nr_qam256_llr_2layer_lbest_f32_simd is the fp32 alternative.
     NRLB_VI res[8];
     for (int p = 0; p < 8; p++) {
       const NRLB_VI diff = NRLB_MM(subs_epi16)(max0[p], max1[p]);
@@ -821,10 +833,346 @@ void NRLB_NAME(nr_qam256_llr_2layer_lbest_q15_simd)(c16_t *stream0_in,
                                    &stream0_out[re * 8],
                                    &rho01[re],
                                    length - re,
-                                   pattern == 3 ? 3 : 0);
+                                   pattern == 3 ? 3 : 0,
+                                   lambda);
 }
 
 #undef NR_LBEST_METRIC16_256
 #undef NR_LBEST_EVAL16_256
+
+// ============================================================================
+// fp32-metric variant of the 2-layer 64QAM and 256QAM L-best / full-ML kernels. Same seed, candidate set
+// (pattern 1 = 3x3 window, 3 = full grid), conditional nuisance slice and graded fallback as the int16
+// kernels, plus the adaptive window (pattern 1: full grid on the REs below NR_LBEST_WIDE_SINR*), but the candidate metric and the max-log reduction run in fp32 on half-width vectors,
+// following nr_qam{64,256}_llr_2layer_lbest (float references) term by term. The int16 metrics need a
+// coarse scale (1/8 for 64QAM, 1/4 for 256QAM) for their dynamic range, plus truncations: bits with a
+// small |LLR| (the ones a high-rate code has to resolve) then take the wrong sign often enough to cost
+// ~1.2-1.4 dB at 70% throughput for 256QAM MCS 27 (4 RX, TDL-A), and for 64QAM with 2 RX at high SNR.
+// ============================================================================
+static inline NRLB_VF NRLB_NAME(nrlbw_sel_ps)(NRLB_VI mask, NRLB_VF a, NRLB_VF b) // mask ? a : b (32-bit lanes)
+{
+  return NRLB_CASTSI_PS(NRLB_BLENDV(NRLB_CASTPS_SI(b), NRLB_CASTPS_SI(a), mask));
+}
+
+// Gray bits (38.211 5.1) of a float PAM level vector, nb bits per axis (all-ones 32-bit lanes where the bit is
+// 1): b0 = sign, then |L| against halving thresholds M/2, M/4, ...
+static inline void NRLB_NAME(nrlbw_bits_ps)(NRLB_VF lvl, int nb, NRLB_VI b[4])
+{
+  const NRLB_VF nz = NRLB_MM(set1_ps)(-0.0f);
+  b[0] = NRLB_CMPPS_SI(lvl, NRLB_MM(setzero_ps)(), SIMDE_CMP_LT_OQ);
+  NRLB_VF r = NRLB_MM(andnot_ps)(nz, lvl);
+  float t = (float)(1 << (nb - 1));
+  for (int k = 1; k < nb; k++) {
+    const NRLB_VF tv = NRLB_MM(set1_ps)(t);
+    b[k] = NRLB_CMPPS_SI(r, tv, SIMDE_CMP_GT_OQ);
+    r = NRLB_MM(andnot_ps)(nz, NRLB_MM(sub_ps)(r, tv));
+    t *= 0.5f;
+  }
+}
+
+// Candidate grid of one half vector: nI levels per axis, the window around the seed centre (cI, cQ) or, if full,
+// all M levels; conditional nuisance slice and max-log per axis. llr / uns: per-bit LLR and "one side unspanned".
+static inline void NRLB_NAME(nrlbw_grid_f32)(const NRLB_VF z[4], // z1r, z1i, z2r, z2i
+                                              NRLB_VF rr,
+                                              NRLB_VF ri,
+                                              NRLB_VF hP0,
+                                              NRLB_VF hP1,
+                                              NRLB_VF sl,
+                                              NRLB_VF cI,
+                                              NRLB_VF cQ,
+                                              int full,
+                                              int nb,
+                                              NRLB_VI llr[8],
+                                              NRLB_VI uns[8])
+{
+  const int M = 1 << nb, nI = full ? M : 3;
+  const float Lmax = (float)(M - 1);
+  const NRLB_VF NA = NRLB_MM(set1_ps)(nb == 3 ? 1.0f / 6.48074069840786f : 1.0f / 13.038404810405298f);
+  const NRLB_VF NEG = NRLB_MM(set1_ps)(-1e30f);
+  const NRLB_VF z1r = z[0], z1i = z[1], z2r = z[2], z2i = z[3];
+  // per-axis candidate levels: the 3x3 window around the seed (clamped as the int16 kernels) or all M
+  NRLB_VF lvI[16], lvQ[16];
+  NRLB_VI bI[16][4], bQ[16][4];
+  for (int k = 0; k < nI; k++) {
+    if (full) {
+      lvI[k] = lvQ[k] = NRLB_MM(set1_ps)((float)(2 * k - (M - 1)));
+    } else {
+      const NRLB_VF o = NRLB_MM(set1_ps)((float)(2 * k - 2));
+      lvI[k] = NRLB_NAME(nrlbw_clamp)(NRLB_MM(add_ps)(cI, o), -Lmax, Lmax);
+      lvQ[k] = NRLB_NAME(nrlbw_clamp)(NRLB_MM(add_ps)(cQ, o), -Lmax, Lmax);
+    }
+    NRLB_NAME(nrlbw_bits_ps)(lvI[k], nb, bI[k]);
+    NRLB_NAME(nrlbw_bits_ps)(lvQ[k], nb, bQ[k]);
+  }
+
+  // max-log per axis: rows (I level) and columns (Q level) of the candidate grid
+  NRLB_VF rowMax[16], colMax[16];
+  for (int k = 0; k < nI; k++)
+    rowMax[k] = colMax[k] = NEG;
+  for (int a = 0; a < nI; a++) {
+    const NRLB_VF x1r = NRLB_MM(mul_ps)(lvI[a], NA);
+    for (int b = 0; b < nI; b++) {
+      const NRLB_VF x1i = NRLB_MM(mul_ps)(lvQ[b], NA);
+      // Re{x1* z1} - P0 |x1|^2 / 2
+      NRLB_VF m = NRLB_MM(sub_ps)(NRLB_MM(add_ps)(NRLB_MM(mul_ps)(x1r, z1r), NRLB_MM(mul_ps)(x1i, z1i)),
+                                  NRLB_MM(mul_ps)(hP0, NRLB_MM(add_ps)(NRLB_MM(mul_ps)(x1r, x1r), NRLB_MM(mul_ps)(x1i, x1i))));
+      // conditional ML nuisance x2* = Q((z2 - conj(rho) x1) / P1)
+      const NRLB_VF cr = NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, x1r), NRLB_MM(mul_ps)(ri, x1i));
+      const NRLB_VF ci = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(rr, x1i), NRLB_MM(mul_ps)(ri, x1r));
+      const NRLB_VF I2 = NRLB_NAME(nrlbw_clamp)(NRLB_NAME(nrlbw_round_odd)(NRLB_MM(mul_ps)(NRLB_MM(sub_ps)(z2r, cr), sl)), -Lmax, Lmax);
+      const NRLB_VF Q2 = NRLB_NAME(nrlbw_clamp)(NRLB_NAME(nrlbw_round_odd)(NRLB_MM(mul_ps)(NRLB_MM(sub_ps)(z2i, ci), sl)), -Lmax, Lmax);
+      const NRLB_VF x2r = NRLB_MM(mul_ps)(I2, NA), x2i = NRLB_MM(mul_ps)(Q2, NA);
+      m = NRLB_MM(add_ps)(m, NRLB_MM(sub_ps)(NRLB_MM(add_ps)(NRLB_MM(mul_ps)(x2r, z2r), NRLB_MM(mul_ps)(x2i, z2i)),
+                                             NRLB_MM(mul_ps)(hP1, NRLB_MM(add_ps)(NRLB_MM(mul_ps)(x2r, x2r), NRLB_MM(mul_ps)(x2i, x2i)))));
+      // - Re{x1* rho x2}
+      const NRLB_VF cxr = NRLB_MM(add_ps)(NRLB_MM(mul_ps)(x1r, x2r), NRLB_MM(mul_ps)(x1i, x2i));
+      const NRLB_VF cxi = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(x1r, x2i), NRLB_MM(mul_ps)(x1i, x2r));
+      m = NRLB_MM(sub_ps)(m, NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(rr, cxr), NRLB_MM(mul_ps)(ri, cxi)));
+      rowMax[a] = NRLB_MM(max_ps)(rowMax[a], m);
+      colMax[b] = NRLB_MM(max_ps)(colMax[b], m);
+    }
+  }
+  const NRLB_VF lim = NRLB_MM(set1_ps)(-1e29f);
+  for (int k = 0; k < nb; k++) {
+    NRLB_VF m0I = NEG, m1I = NEG, m0Q = NEG, m1Q = NEG;
+    for (int a = 0; a < nI; a++) {
+      m0I = NRLB_MM(max_ps)(m0I, NRLB_NAME(nrlbw_sel_ps)(bI[a][k], NEG, rowMax[a]));
+      m1I = NRLB_MM(max_ps)(m1I, NRLB_NAME(nrlbw_sel_ps)(bI[a][k], rowMax[a], NEG));
+      m0Q = NRLB_MM(max_ps)(m0Q, NRLB_NAME(nrlbw_sel_ps)(bQ[a][k], NEG, colMax[a]));
+      m1Q = NRLB_MM(max_ps)(m1Q, NRLB_NAME(nrlbw_sel_ps)(bQ[a][k], colMax[a], NEG));
+    }
+    llr[2 * k] = NRLB_MM(cvttps_epi32)(NRLB_NAME(nrlbw_clamp)(NRLB_MM(sub_ps)(m0I, m1I), -32768.0f, 32767.0f));
+    llr[2 * k + 1] = NRLB_MM(cvttps_epi32)(NRLB_NAME(nrlbw_clamp)(NRLB_MM(sub_ps)(m0Q, m1Q), -32768.0f, 32767.0f));
+    uns[2 * k] = NRLB_OR(NRLB_CMPPS_SI(m0I, lim, SIMDE_CMP_LT_OQ), NRLB_CMPPS_SI(m1I, lim, SIMDE_CMP_LT_OQ));
+    uns[2 * k + 1] = NRLB_OR(NRLB_CMPPS_SI(m0Q, lim, SIMDE_CMP_LT_OQ), NRLB_CMPPS_SI(m1Q, lim, SIMDE_CMP_LT_OQ));
+  }
+}
+
+// pattern 1: 3x3 window, and the full grid on the REs below NR_LBEST_WIDE_SINR* (adaptive window); 3: full grid.
+static inline void NRLB_NAME(nrlbw_lbest_f32)(c16_t *stream0_in,
+                                               c16_t *stream1_in,
+                                               c16_t *ch_mag,
+                                               c16_t *ch_mag_i,
+                                               int16_t *stream0_out,
+                                               c16_t *rho01,
+                                               uint32_t length,
+                                               int pattern,
+                                               float lambda,
+                                               int nb)
+{
+  // nb = 3: 64QAM (PAM-8, cm = ||h||^2 * 4/sqrt(42)); nb = 4: 256QAM (PAM-16, cm = ||h||^2 * 8/sqrt(170))
+  const float sqK = nb == 3 ? 6.48074069840786f : 13.038404810405298f;
+  const int M = 1 << nb, Qm = 2 * nb;
+  const float psc = sqK / (float)(M / 2); // cm -> ||h||^2
+  const NRLB_VF lam = NRLB_MM(set1_ps)(lambda), epsh = NRLB_MM(set1_ps)(0.5f * NR_2LAYER_CSI_EPS);
+  const NRLB_VF SK = NRLB_MM(set1_ps)(sqK);
+  const NRLB_VF PSC = NRLB_MM(set1_ps)(psc);
+  const NRLB_VF HALF = NRLB_MM(set1_ps)(0.5f), ZERO = NRLB_MM(setzero_ps)();
+  const NRLB_VF WT = NRLB_MM(set1_ps)(nb == 4 ? NR_LBEST_WIDE_SINR256 : NR_LBEST_WIDE_SINR64);
+  const int full = (pattern == 3);
+
+  uint32_t re = 0;
+  for (int last = length < NRLB_N; !last; re += NRLB_N) {
+    if (re + NRLB_N >= length) {
+      re = length - NRLB_N;
+      last = 1;
+    }
+    NRLB_VI z1r16, z1i16, z2r16, z2i16, rr16, ri16, cm0, cm1, dummy;
+    NRLB_NAME(nrlbw_load)(&stream0_in[re], &z1r16, &z1i16);
+    NRLB_NAME(nrlbw_load)(&stream1_in[re], &z2r16, &z2i16);
+    NRLB_NAME(nrlbw_load)(&rho01[re], &rr16, &ri16);
+    NRLB_NAME(nrlbw_load)(&ch_mag[re], &cm0, &dummy);
+    NRLB_NAME(nrlbw_load)(&ch_mag_i[re], &cm1, &dummy);
+
+    NRLB_VI centerI, centerQ, dirImask, dirQmask, axisLLR[8];
+    if (nb == 4)
+      NRLB_NAME(nrlbw_seed256)(z1r16, z1i16, z2r16, z2i16, rr16, ri16, cm0, cm1, lam, epsh, &centerI, &centerQ, &dirImask, &dirQmask, axisLLR);
+    else
+      NRLB_NAME(nrlbw_seed)(z1r16, z1i16, z2r16, z2i16, rr16, ri16, cm0, cm1, lam, epsh, &centerI, &centerQ, &dirImask, &dirQmask, axisLLR);
+    (void)dirImask;
+    (void)dirQmask;
+
+    NRLB_VI llr32[8][2], uns32[8][2];
+    for (int h = 0; h < 2; h++) {
+      const NRLB_VF z[4] = {NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(z1r16, h)),
+                            NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(z1i16, h)),
+                            NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(z2r16, h)),
+                            NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(z2i16, h))};
+      const NRLB_VF rr = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(rr16, h)), ri = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(ri16, h));
+      const NRLB_VF P0 = NRLB_MM(mul_ps)(NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(cm0, h)), PSC);
+      const NRLB_VF P1 = NRLB_MM(mul_ps)(NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(cm1, h)), PSC);
+      const NRLB_VF hP0 = NRLB_MM(mul_ps)(HALF, P0), hP1 = NRLB_MM(mul_ps)(HALF, P1);
+      // nuisance slice scale sqrt(K)/P1 (0 where P1 == 0, as the references)
+      const NRLB_VF sl = NRLB_NAME(nrlbw_sel_ps)(NRLB_CMPPS_SI(P1, ZERO, SIMDE_CMP_NEQ_OQ), NRLB_MM(div_ps)(SK, P1), ZERO);
+      const NRLB_VF cI = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(centerI, h));
+      const NRLB_VF cQ = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(centerQ, h));
+      NRLB_VI l[8], u[8];
+      NRLB_NAME(nrlbw_grid_f32)(z, rr, ri, hP0, hP1, sl, cI, cQ, full, nb, l, u);
+      if (!full) {
+        // adaptive window (nr_lbest_wide_re): the full grid replaces the window on the low-SINR REs
+        const NRLB_VF lame = NRLB_MM(add_ps)(lam, NRLB_MM(mul_ps)(epsh, NRLB_MM(add_ps)(P0, P1)));
+        const NRLB_VF P1s = NRLB_MM(add_ps)(P1, lame);
+        const NRLB_VF det = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(P0, P1s), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, rr), NRLB_MM(mul_ps)(ri, ri)));
+        const NRLB_VI wide = NRLB_CMPPS_SI(det, NRLB_MM(mul_ps)(WT, NRLB_MM(mul_ps)(lame, P1s)), SIMDE_CMP_LT_OQ);
+        if (NRLB_ANY32(wide)) {
+          NRLB_VI lf[8], uf[8];
+          NRLB_NAME(nrlbw_grid_f32)(z, rr, ri, hP0, hP1, sl, cI, cQ, 1, nb, lf, uf);
+          for (int p = 0; p < Qm; p++) {
+            l[p] = NRLB_BLENDV(l[p], lf[p], wide);
+            u[p] = NRLB_ANDNOT(wide, u[p]);
+          }
+        }
+      }
+      for (int p = 0; p < Qm; p++) {
+        llr32[p][h] = l[p];
+        uns32[p][h] = u[p];
+      }
+    }
+    NRLB_VI res[8];
+    for (int p = 0; p < Qm; p++) {
+      const NRLB_VI r = NRLB_NAME(nrlbw_pack32)(llr32[p][0], llr32[p][1]);
+      // unspanned bit (one side has no candidate): graded per-axis seed LLR, as the int16 kernels
+      res[p] = NRLB_BLENDV(r, axisLLR[p], NRLB_NAME(nrlbw_pack32)(uns32[p][0], uns32[p][1]));
+    }
+    NRLB_NAME(nrlbw_store_llr)(stream0_out, re, res, Qm);
+  }
+
+  // fewer than one SIMD block: the float reference per RE, same candidate set (window or full grid)
+  for (; re < length; re++) {
+    const int wide = full || nr_lbest_wide_re(ch_mag[re].r * psc, ch_mag_i[re].r * psc, rho01[re].r, rho01[re].i, lambda, nb);
+    if (nb == 4)
+      nr_qam256_llr_2layer_lbest(&stream0_in[re], &stream1_in[re], &ch_mag[re], &ch_mag_i[re], &stream0_out[re * 8], &rho01[re], 1, wide ? 256 : 9, lambda);
+    else
+      nr_qam64_llr_2layer_lbest(&stream0_in[re], &stream1_in[re], &ch_mag[re], &ch_mag_i[re], &stream0_out[re * 6], &rho01[re], 1, wide ? 64 : 9, lambda);
+  }
+}
+
+void NRLB_NAME(nr_qam256_llr_2layer_lbest_f32_simd)(c16_t *stream0_in,
+                                                    c16_t *stream1_in,
+                                                    c16_t *ch_mag,
+                                                    c16_t *ch_mag_i,
+                                                    int16_t *stream0_out,
+                                                    c16_t *rho01,
+                                                    uint32_t length,
+                                                    int pattern,
+                                                    float lambda)
+{
+  NRLB_NAME(nrlbw_lbest_f32)(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda, 4);
+}
+
+void NRLB_NAME(nr_qam64_llr_2layer_lbest_f32_simd)(c16_t *stream0_in,
+                                                   c16_t *stream1_in,
+                                                   c16_t *ch_mag,
+                                                   c16_t *ch_mag_i,
+                                                   int16_t *stream0_out,
+                                                   c16_t *rho01,
+                                                   uint32_t length,
+                                                   int pattern,
+                                                   float lambda)
+{
+  NRLB_NAME(nrlbw_lbest_f32)(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda, 3);
+}
+
+
+// Piecewise-linear per-axis Gray-PAM LLR, nb bits per axis (M = 2^nb levels): v0 = est, v_b = M / 2^b - |v_(b-1)|,
+// out[b] = g4 * v_b with g4 = 4 g in level units. Equal to max-log g * (d1 - d0) within the inner decision region
+// of each bit; outside it max-log has steeper slopes, but only on bits that are already reliable (coded throughput
+// unchanged on TDL-A, 2 and 4 Rx, 64/256QAM), at ~40% of the 64/256QAM MMSE kernel cost.
+static inline void NRLB_NAME(nrlbw_pam_llr)(NRLB_VF est, NRLB_VF g4, int nb, NRLB_VF out[4])
+{
+  const NRLB_VF sgn = NRLB_MM(set1_ps)(-0.0f);
+  const float M = (float)(1 << nb);
+  NRLB_VF v = est;
+  out[0] = NRLB_MM(mul_ps)(g4, v);
+  if (nb >= 2) {
+    v = NRLB_MM(sub_ps)(NRLB_MM(set1_ps)(M / 2), NRLB_MM(andnot_ps)(sgn, v));
+    out[1] = NRLB_MM(mul_ps)(g4, v);
+  }
+  if (nb >= 3) {
+    v = NRLB_MM(sub_ps)(NRLB_MM(set1_ps)(M / 4), NRLB_MM(andnot_ps)(sgn, v));
+    out[2] = NRLB_MM(mul_ps)(g4, v);
+  }
+  if (nb >= 4) {
+    v = NRLB_MM(sub_ps)(NRLB_MM(set1_ps)(M / 8), NRLB_MM(andnot_ps)(sgn, v));
+    out[3] = NRLB_MM(mul_ps)(g4, v);
+  }
+}
+
+// ============================================================================
+// 2-layer linear MMSE: the L = 1 member of the L-best family. Unbiased MMSE estimate of the target layer (the
+// L-best seed) and piecewise-linear per-axis Gray-PAM LLRs for every bit (nrlbw_pam_llr) at the max-log scale,
+// with the post-MMSE energy as the reliability, g = 0.5 * Peff / K: the L-best fallback scale. fp32 throughout.
+// Inputs (compensated, >> log2_maxh): z0 = target-layer MRC output, z1 = other layer, g00/g11 = Gram diagonal
+// ||h||^2 (real part), rho01 = h0^H h1; lambda = noise variance (nr_2layer_seed_lambda). Qm = 2..8.
+// ============================================================================
+void NRLB_NAME(nr_llr_2layer_mmse_simd)(const c16_t *z0,
+                                        const c16_t *z1,
+                                        const c16_t *g00,
+                                        const c16_t *g11,
+                                        const c16_t *rho01,
+                                        int16_t *out,
+                                        uint32_t length,
+                                        int mod_order,
+                                        float lambda)
+{
+  const int nb = mod_order / 2;
+  static const float sqK[5] = {0, 1.4142135623730951f, 3.1622776601683795f, 6.48074069840786f, 13.038404810405298f};
+  static const float K[5] = {0, 2.0f, 10.0f, 42.0f, 170.0f};
+  const NRLB_VF lam = NRLB_MM(set1_ps)(lambda), ONE = NRLB_MM(set1_ps)(1.0f);
+  const NRLB_VF epsh = NRLB_MM(set1_ps)(0.5f * NR_2LAYER_CSI_EPS);
+  const NRLB_VF SQ = NRLB_MM(set1_ps)(sqK[nb]), GK = NRLB_MM(set1_ps)(2.0f / K[nb]); // 4 g: PWL slope
+  __attribute__((aligned(64))) int16_t tmp[8][NRLB_N];
+
+  uint32_t re = 0;
+  for (int last = length < NRLB_N; !last; re += NRLB_N) {
+    if (re + NRLB_N >= length) {
+      re = length - NRLB_N;
+      last = 1;
+    }
+    NRLB_VI z0r16, z0i16, z1r16, z1i16, rr16, ri16, p0_16, p1_16, dummy;
+    NRLB_NAME(nrlbw_load)(&z0[re], &z0r16, &z0i16);
+    NRLB_NAME(nrlbw_load)(&z1[re], &z1r16, &z1i16);
+    NRLB_NAME(nrlbw_load)(&rho01[re], &rr16, &ri16);
+    NRLB_NAME(nrlbw_load)(&g00[re], &p0_16, &dummy);
+    NRLB_NAME(nrlbw_load)(&g11[re], &p1_16, &dummy);
+    NRLB_VI llr32[8][2];
+    for (int h = 0; h < 2; h++) {
+      const NRLB_VF z0r = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(z0r16, h)), z0i = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(z0i16, h));
+      const NRLB_VF z1r = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(z1r16, h)), z1i = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(z1i16, h));
+      const NRLB_VF rr = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(rr16, h)), ri = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(ri16, h));
+      const NRLB_VF P0 = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(p0_16, h));
+      const NRLB_VF P1 = NRLB_MM(cvtepi32_ps)(NRLB_NAME(nrlbw_widen)(p1_16, h));
+      const NRLB_VF P1s = NRLB_MM(add_ps)(NRLB_MM(add_ps)(P1, lam), NRLB_MM(mul_ps)(epsh, NRLB_MM(add_ps)(P0, P1)));
+      // unbiased MMSE: x = ((P1 + lambda_eff) z0 - rho z1) / (P0 (P1 + lambda_eff) - |rho|^2), lambda_eff as the seeds
+      const NRLB_VF det = NRLB_MM(max_ps)(
+          NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(P0, P1s), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, rr), NRLB_MM(mul_ps)(ri, ri))), ONE);
+      const NRLB_VF numr = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(P1s, z0r), NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(rr, z1r), NRLB_MM(mul_ps)(ri, z1i)));
+      const NRLB_VF numi = NRLB_MM(sub_ps)(NRLB_MM(mul_ps)(P1s, z0i), NRLB_MM(add_ps)(NRLB_MM(mul_ps)(rr, z1i), NRLB_MM(mul_ps)(ri, z1r)));
+      const NRLB_VF est[2] = {NRLB_MM(mul_ps)(NRLB_MM(div_ps)(numr, det), SQ), NRLB_MM(mul_ps)(NRLB_MM(div_ps)(numi, det), SQ)};
+      const NRLB_VF g = NRLB_MM(mul_ps)(GK, NRLB_MM(div_ps)(det, NRLB_MM(max_ps)(P1s, ONE)));
+      for (int ax = 0; ax < 2; ax++) { // I, Q
+        NRLB_VF l[4];
+        NRLB_NAME(nrlbw_pam_llr)(est[ax], g, nb, l);
+        for (int b = 0; b < nb; b++)
+          llr32[2 * b + ax][h] = NRLB_NAME(nrlbw_cvt_sat)(l[b]);
+      }
+    }
+    // {I0,Q0,I1,Q1,...} per RE: the vector transpose store for Qm 6/8, a scalar interleave for QPSK/16QAM
+    NRLB_VI res[8];
+    for (int p = 0; p < mod_order; p++)
+      res[p] = NRLB_NAME(nrlbw_pack32)(llr32[p][0], llr32[p][1]);
+    if (mod_order >= 6) {
+      NRLB_NAME(nrlbw_store_llr)(out, re, res, mod_order);
+    } else {
+      for (int p = 0; p < mod_order; p++)
+        NRLB_STOREU(tmp[p], res[p]);
+      for (int i = 0; i < NRLB_N; i++)
+        for (int p = 0; p < mod_order; p++)
+          out[(re + i) * mod_order + p] = tmp[p][i];
+    }
+  }
+  if (re < length)
+    nr_llr_2layer_mmse_ref(&z0[re], &z1[re], &g00[re], &g11[re], &rho01[re], &out[re * mod_order], length - re, mod_order, lambda);
+}
 
 #endif

@@ -4,9 +4,17 @@
 
 #include "nr_compute_llr.h"
 #include <stdlib.h>
+#include <math.h>
 #include "PHY/impl_defs_top.h"
 #include "PHY/TOOLS/tools_defs.h"
 #include "nr_lbest_simd.h"
+#if defined(NR_LBEST_F16)
+#include "nr_lbest_f16.h"
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
+#endif
 #ifdef __aarch64__
 #define USE_128BIT
 #endif
@@ -15,6 +23,24 @@
 // the caller adds. Empirical optima from nr_ulsim/nr_dlsim offset sweeps (TDL-A, 2 layers, 2 and 4 RX,
 // 200 TBs per point, each Qm at its high MCS): a uniform -2, tuned for 256QAM, over-heats
 // QPSK/16/64QAM and loses the ML gain (QPSK/16QAM ML even fall below linear MMSE).
+// L-best seed regularization in the compensated (Pp, rho) units: the Gram is |h|^2 >> shift and the
+// matched-filter noise is |h|^2 * nvar >> shift, so the MMSE term is nvar / 2^shift (fractional: at high SNR
+// it is below one unit). NR_2LAYER_CSI_EPS adds the channel-estimation error in the kernels.
+float nr_2layer_seed_lambda(uint32_t nvar, int shift)
+{
+  return ldexpf((float)nvar, -shift);
+}
+
+int nr_llr8_shift(int mod_order, int nb_layers)
+{
+  // Unshifted, 65% of the 16QAM single-layer LLRs (no >>4 as for QPSK) saturate int8, an error floor at low
+  // code rate, and ~30% of the 64QAM ones; QPSK, 256QAM and the 2-layer 16QAM units do best unshifted (ulsim /
+  // dlsim TDL-A).
+  if (mod_order == 4 && nb_layers == 1)
+    return 2;
+  return mod_order == 6 ? 1 : 0;
+}
+
 int nr_ml_llr_maxh_off(int mod_order, int lbest)
 {
   switch (mod_order) {
@@ -32,16 +58,6 @@ int nr_ml_llr_maxh_off(int mod_order, int lbest)
     default:
       return -2;
   }
-}
-
-// log2_maxh offset for the 2-layer linear MMSE receiver (nr_compute_MMSE_llr), before the
-// antenna-gain term log2(nb_rx/2) the caller adds (as for ML). TDL-A, 2 layers, 200 trials: -3+1
-// is best or tied for QPSK..256QAM at 4 RX, and -3 at 2 RX. The former fixed -3 at 4 RX (no antenna
-// term) left a BLER floor (~0.3 at 64QAM MCS 27 / 256QAM, 25-32 dB); one bit hotter fails outright.
-int nr_mmse_llr_maxh_off(int mod_order)
-{
-  (void)mod_order; // one value fits all orders today; kept per-order like nr_ml_llr_maxh_off
-  return -3;
 }
 
 // Channel-level part of log2_maxh for the 2-layer receivers, from avgs = the largest per-antenna,
@@ -104,7 +120,6 @@ void nr_qpsk_llr_2layer(c16_t *stream0_in, c16_t *stream1_in, int16_t *stream0_o
   simde__m128i *rho01_128i = (simde__m128i *)rho01;
   simde__m128i *stream0_128i_in = (simde__m128i *)stream0_in;
   simde__m128i *stream1_128i_in = (simde__m128i *)stream1_in;
-  simde__m128i *stream0_128i_out = (simde__m128i *)stream0_out;
   simde__m128i ONE_OVER_2_SQRT_2 = simde_mm_set1_epi16(23170); // round(2 ^ 16 / (2 * sqrt(2)))
 
   // In each iteration, we take 8 complex symbols
@@ -240,20 +255,23 @@ void nr_qpsk_llr_2layer(c16_t *stream0_in, c16_t *stream1_in, int16_t *stream0_o
     y0r = simde_mm_subs_epi16(logmax_num_re0, logmax_den_re0); // LLR of first bit [L1(1), L1(2), L1(3), L1(4)]
     y0i = simde_mm_subs_epi16(logmax_num_im0, logmax_den_im0); // LLR of second bit [L2(1), L2(2), L2(3), L2(4)]
 
-    // [L1(1), L2(1), L1(2), L2(2)]
-    simde_mm_storeu_si128(&stream0_128i_out[i], simde_mm_unpacklo_epi16(y0r, y0i));
-
-    // false if only 2 REs remain
-    if (i < ((length >> 1) - 1)) {
-      simde_mm_storeu_si128(&stream0_128i_out[i + 1], simde_mm_unpackhi_epi16(y0r, y0i));
-    }
+    // Interleave [L1,L2] per RE for the 8 REs [re_base, re_base+8), then store EXACTLY the valid
+    // ones. RE-exact: never write past `length` (tile-safety; else the tail spills into the
+    // adjacent layer's LLR buffer).
+    simde__m128i out2[2];
+    out2[0] = simde_mm_unpacklo_epi16(y0r, y0i); // REs re_base+0..3
+    out2[1] = simde_mm_unpackhi_epi16(y0r, y0i); // REs re_base+4..7
+    const uint32_t re_base = (uint32_t)i * 4;
+    uint32_t rem = (length > re_base) ? (length - re_base) : 0;
+    if (rem > 8)
+      rem = 8;
+    memcpy(&stream0_out[re_base * 2], out2, (size_t)rem * 2 * sizeof(int16_t));
   }
 #else
 
   simde__m256i *rho01_256i = (simde__m256i *)rho01;
   simde__m256i *stream0_256i_in = (simde__m256i *)stream0_in;
   simde__m256i *stream1_256i_in = (simde__m256i *)stream1_in;
-  simde__m256i *stream0_256i_out = (simde__m256i *)stream0_out;
   simde__m256i ONE_OVER_2_SQRT_2 = simde_mm256_set1_epi16(23170); // round(2 ^ 16 / (2 * sqrt(2)))
 
   // In each iteration, we take 16 complex symbols
@@ -391,19 +409,22 @@ void nr_qpsk_llr_2layer(c16_t *stream0_in, c16_t *stream1_in, int16_t *stream0_o
     y0i = simde_mm256_subs_epi16(logmax_num_im0,
                                  logmax_den_im0); // LLR of second bit [L2(1), L2(2), L2(3), L2(4), L2(5), L2(6), L2(7), L2(8)]
 
-    // [L1(1), L2(1), L1(2), L2(2) ...]
-    simde__m128i *stream0_128i_out = (simde__m128i *)&stream0_256i_out[i];
+    // Interleave [L1,L2] per RE for the 16 REs [re_base, re_base+16), then store EXACTLY the valid
+    // ones. RE-exact: never write past `length` — else the tail block spills into the adjacent
+    // layer's LLR buffer, which corrupts RE-sub-range (tiled) calls (whole-symbol calls only spill
+    // into harmless padding, hiding the bug).
     simde__m128i *y0r_128 = (simde__m128i *)&y0r;
     simde__m128i *y0i_128 = (simde__m128i *)&y0i;
-    simde_mm_storeu_si128(&stream0_128i_out[0], simde_mm_unpacklo_epi16(y0r_128[0], y0i_128[0]));
-    simde_mm_storeu_si128(&stream0_128i_out[1], simde_mm_unpackhi_epi16(y0r_128[0], y0i_128[0]));
-
-    // false if only 4 REs remain
-    if (i < ((length >> 2) - 1)) {
-      simde__m128i *stream0_128i_out = (simde__m128i *)&stream0_256i_out[i + 1];
-      simde_mm_storeu_si128(&stream0_128i_out[0], simde_mm_unpacklo_epi16(y0r_128[1], y0i_128[1]));
-      simde_mm_storeu_si128(&stream0_128i_out[1], simde_mm_unpackhi_epi16(y0r_128[1], y0i_128[1]));
-    }
+    simde__m128i out4[4];
+    out4[0] = simde_mm_unpacklo_epi16(y0r_128[0], y0i_128[0]); // REs re_base+0..3
+    out4[1] = simde_mm_unpackhi_epi16(y0r_128[0], y0i_128[0]); // REs re_base+4..7
+    out4[2] = simde_mm_unpacklo_epi16(y0r_128[1], y0i_128[1]); // REs re_base+8..11
+    out4[3] = simde_mm_unpackhi_epi16(y0r_128[1], y0i_128[1]); // REs re_base+12..15
+    const uint32_t re_base = (uint32_t)i * 8;
+    uint32_t rem = (length > re_base) ? (length - re_base) : 0;
+    if (rem > 16)
+      rem = 16;
+    memcpy(&stream0_out[re_base * 2], out4, (size_t)rem * 2 * sizeof(int16_t));
   }
 #endif
 }
@@ -651,7 +672,6 @@ void nr_qam16_llr_2layer(c16_t *stream0_in,
   simde__m128i *rho01_128i = (simde__m128i *)rho01;
   simde__m128i *stream0_128i_in = (simde__m128i *)stream0_in;
   simde__m128i *stream1_128i_in = (simde__m128i *)stream1_in;
-  simde__m128i *stream0_128i_out = (simde__m128i *)stream0_out;
   simde__m128i *ch_mag_128i = (simde__m128i *)ch_mag;
   simde__m128i *ch_mag_128i_i = (simde__m128i *)ch_mag_i;
 
@@ -866,16 +886,23 @@ void nr_qam16_llr_2layer(c16_t *stream0_in,
     xmm1 = simde_mm_unpackhi_epi16(y0r, y1r); // [L1(5), L2(5), L1(6), L2(6), L1(7), L2(7), L1(8), L2(8)]
     xmm2 = simde_mm_unpacklo_epi16(y0i, y1i); // [L3(1), L4(1), L3(2), L4(2), L3(3), L4(3), L3(4), L4(4)]
     xmm3 = simde_mm_unpackhi_epi16(y0i, y1i); // [L3(5), L4(5), L3(6), L4(6), L3(7), L4(7), L3(8), L4(8)]
-    stream0_128i_out[2 * i + 0] = simde_mm_unpacklo_epi32(xmm0, xmm2); // 8 LLRs, 2 REs
-    stream0_128i_out[2 * i + 1] = simde_mm_unpackhi_epi32(xmm0, xmm2); // 8 LLRs, 2 REs
-    stream0_128i_out[2 * i + 2] = simde_mm_unpacklo_epi32(xmm1, xmm3); // 8 LLRs, 2 REs
-    stream0_128i_out[2 * i + 3] = simde_mm_unpackhi_epi32(xmm1, xmm3); // 8 LLRs, 2 REs
+    // RE-exact: interleave the 8 REs [re_base, re_base+8) (2 REs per __m128i) and store only the
+    // valid ones (never past `length`) so the tail does not spill into the adjacent layer (tile-safety).
+    simde__m128i out4[4];
+    out4[0] = simde_mm_unpacklo_epi32(xmm0, xmm2); // REs re_base+0..1
+    out4[1] = simde_mm_unpackhi_epi32(xmm0, xmm2); // REs re_base+2..3
+    out4[2] = simde_mm_unpacklo_epi32(xmm1, xmm3); // REs re_base+4..5
+    out4[3] = simde_mm_unpackhi_epi32(xmm1, xmm3); // REs re_base+6..7
+    const uint32_t re_base = (uint32_t)i * 4;
+    uint32_t rem = (length > re_base) ? (length - re_base) : 0;
+    if (rem > 8)
+      rem = 8;
+    memcpy(&stream0_out[re_base * 4], out4, (size_t)rem * 4 * sizeof(int16_t));
   }
 #else
   simde__m256i *rho01_256i = (simde__m256i *)rho01;
   simde__m256i *stream0_256i_in = (simde__m256i *)stream0_in;
   simde__m256i *stream1_256i_in = (simde__m256i *)stream1_in;
-  simde__m256i *stream0_256i_out = (simde__m256i *)stream0_out;
   simde__m256i *ch_mag_256i = (simde__m256i *)ch_mag;
   simde__m256i *ch_mag_256i_i = (simde__m256i *)ch_mag_i;
 
@@ -1090,25 +1117,25 @@ void nr_qam16_llr_2layer(c16_t *stream0_in,
     simde__m128i *y1r_128 = (simde__m128i *)&y1r;
     simde__m128i *y0i_128 = (simde__m128i *)&y0i;
     simde__m128i *y1i_128 = (simde__m128i *)&y1i;
-    simde__m128i xmm0_128, xmm1_128, xmm2_128, xmm3_128;
-    xmm0_128 = simde_mm_unpacklo_epi16(y0r_128[0], y1r_128[0]); // [L1(1), L2(1), L1(2), L2(2), L1(3), L2(3), L1(4), L2(4)]
-    xmm1_128 = simde_mm_unpackhi_epi16(y0r_128[0], y1r_128[0]); // [L1(5), L2(5), L1(6), L2(6), L1(7), L2(7), L1(8), L2(8)]
-    xmm2_128 = simde_mm_unpacklo_epi16(y0i_128[0], y1i_128[0]); // [L3(1), L4(1), L3(2), L4(2), L3(3), L4(3), L3(4), L4(4)]
-    xmm3_128 = simde_mm_unpackhi_epi16(y0i_128[0], y1i_128[0]); // [L3(5), L4(5), L3(6), L4(6), L3(7), L4(7), L3(8), L4(8)]
-    simde__m128i *stream0_128i_out = (simde__m128i *)&stream0_256i_out[2 * i + 0];
-    stream0_128i_out[0] = simde_mm_unpacklo_epi32(xmm0_128, xmm2_128); // 8 LLRs, 2 REs
-    stream0_128i_out[1] = simde_mm_unpackhi_epi32(xmm0_128, xmm2_128); // 8 LLRs, 2 REs
-    stream0_128i_out[2] = simde_mm_unpacklo_epi32(xmm1_128, xmm3_128); // 8 LLRs, 2 REs
-    stream0_128i_out[3] = simde_mm_unpackhi_epi32(xmm1_128, xmm3_128); // 8 LLRs, 2 REs
-    xmm0_128 = simde_mm_unpacklo_epi16(y0r_128[1], y1r_128[1]); // [L1(9), L2(9), L1(10), L2(10), L1(11), L2(11), L1(12), L2(12)]
-    xmm1_128 = simde_mm_unpackhi_epi16(y0r_128[1], y1r_128[1]); // [L1(13), L2(13), L1(14), L2(14), L1(15), L2(15), L1(16), L2(16)]
-    xmm2_128 = simde_mm_unpacklo_epi16(y0i_128[1], y1i_128[1]); // [L3(9), L4(9), L3(10), L4(10), L3(11), L4(11), L3(12), L4(12)]
-    xmm3_128 = simde_mm_unpackhi_epi16(y0i_128[1], y1i_128[1]); // [L3(13), L4(13), L3(14), L4(14), L3(15), L4(15), L3(16), L4(16)]
-    stream0_128i_out = (simde__m128i *)&stream0_256i_out[2 * i + 2];
-    stream0_128i_out[0] = simde_mm_unpacklo_epi32(xmm0_128, xmm2_128); // 8 LLRs, 2 REs
-    stream0_128i_out[1] = simde_mm_unpackhi_epi32(xmm0_128, xmm2_128); // 8 LLRs, 2 REs
-    stream0_128i_out[2] = simde_mm_unpacklo_epi32(xmm1_128, xmm3_128); // 8 LLRs, 2 REs
-    stream0_128i_out[3] = simde_mm_unpackhi_epi32(xmm1_128, xmm3_128); // 8 LLRs, 2 REs
+    // Interleave the 4 LLRs/RE for the 16 REs [re_base, re_base+16) into out8 (RE order, 2 REs per
+    // __m128i), then store EXACTLY the valid REs. RE-exact: never write past `length` so the tail
+    // does not spill into the adjacent layer's LLR buffer (tile-safety).
+    simde__m128i out8[8];
+    for (int h = 0; h < 2; h++) {
+      simde__m128i a = simde_mm_unpacklo_epi16(y0r_128[h], y1r_128[h]);
+      simde__m128i b = simde_mm_unpackhi_epi16(y0r_128[h], y1r_128[h]);
+      simde__m128i c = simde_mm_unpacklo_epi16(y0i_128[h], y1i_128[h]);
+      simde__m128i d = simde_mm_unpackhi_epi16(y0i_128[h], y1i_128[h]);
+      out8[h * 4 + 0] = simde_mm_unpacklo_epi32(a, c); // 2 REs
+      out8[h * 4 + 1] = simde_mm_unpackhi_epi32(a, c); // 2 REs
+      out8[h * 4 + 2] = simde_mm_unpacklo_epi32(b, d); // 2 REs
+      out8[h * 4 + 3] = simde_mm_unpackhi_epi32(b, d); // 2 REs
+    }
+    const uint32_t re_base = (uint32_t)i * 8;
+    uint32_t rem = (length > re_base) ? (length - re_base) : 0;
+    if (rem > 16)
+      rem = 16;
+    memcpy(&stream0_out[re_base * 4], out8, (size_t)rem * 4 * sizeof(int16_t));
   }
 #endif
 }
@@ -1805,8 +1832,9 @@ void nr_qam64_llr_2layer(c16_t *stream0_in,
 
     simde__m128i y2i = simde_mm_subs_epi16(logmax_num_re0, logmax_den_re0);
 
-    // Map to output stream, difficult to do in SIMD since we have 6 16bit LLRs
-    for (int re = 0; re < 8; re++) {
+    // Map to output stream. RE-exact: this iter covers REs [i*4, i*4+8); write only those < length
+    // so the tail never spills past nb_re into the adjacent layer's buffer (tile-safety).
+    for (int re = 0; re < 8 && (uint32_t)(i * 4 + re) < length; re++) {
       *stream0_out++ = ((short *)&y0r)[re];
       *stream0_out++ = ((short *)&y1r)[re];
       *stream0_out++ = ((short *)&y2r)[re];
@@ -2509,8 +2537,10 @@ void nr_qam64_llr_2layer(c16_t *stream0_in,
 
     simde__m256i y2i = simde_mm256_subs_epi16(logmax_num_re0, logmax_den_re0);
 
-    // Map to output stream, difficult to do in SIMD since we have 6 16bit LLRs
-    for (int re = 0; re < 16; re++) {
+    // Map to output stream, difficult to do in SIMD since we have 6 16bit LLRs.
+    // RE-exact: this iter covers REs [i*8, i*8+16); write only those < length so the tail never
+    // spills past nb_re into the adjacent layer's buffer (tile-safety).
+    for (int re = 0; re < 16 && (uint32_t)(i * 8 + re) < length; re++) {
       *stream0_out++ = ((short *)&y0r)[re];
       *stream0_out++ = ((short *)&y1r)[re];
       *stream0_out++ = ((short *)&y2r)[re];
@@ -2529,7 +2559,7 @@ void nr_qam64_llr_2layer(c16_t *stream0_in,
  */
 // 2-layer 256QAM direct SIMD full-ML LLR (analogue of nr_qam64_llr_2layer for 64QAM).
 // Exact max-log search over all 256 constellation points, implemented by reusing the
-// verified L-best simd16 machinery on the full 16x16 grid (pattern 3, O(256) per RE via
+// verified L-best machinery (fp32 metric) on the full 16x16 grid (pattern 3, O(256) per RE via
 // the O(1) conditional slice). Replaces an earlier bespoke unrolled kernel that carried an
 // imaginary-axis / magnitude-threshold bug (~46% sign disagreement
 // vs the exact float reference nr_qam256_llr_2layer_lbest).
@@ -2541,14 +2571,15 @@ void nr_qam256_llr_2layer(c16_t *stream0_in,
                           c16_t *rho01,
                           uint32_t length)
 {
-  nr_qam256_llr_2layer_lbest_q15_simd16(stream0_in,
+  nr_qam256_llr_2layer_lbest_f32_simd16(stream0_in,
                                         stream1_in,
                                         ch_mag,
                                         ch_mag_i,
                                         stream0_out,
                                         rho01,
                                         length,
-                                        3 /* full 16x16 ML */);
+                                        3 /* full 16x16 ML */,
+                                        0 /* seed unused by the full search */);
 }
 
 // Arithmetic right shift of n int16 LLRs in place (unaligned-safe, covers the remainder).
@@ -2613,7 +2644,7 @@ static void nr_ml_llr_shift(int16_t *llr_layer0, int16_t *llr_layer1, uint32_t n
 // openair1/PHY/nr_phy_common/src/mimo_llr_continuous_approx.md §9 for the plan.
 //
 // Pipeline (per RE, one target layer):
-//   1. inline ZF/MMSE seed  x_hat1 = (R+lambda I)^{-1} z |_1   from (R,z)
+//   1. inline unbiased MMSE seed  x_hat1 = ((P1+l) z1 - rho z2) / (P0 (P1+l) - |rho|^2)  (l = 0: ZF)
 //   2. candidate set C1 = the L 64QAM points nearest x_hat1
 //   3. for each candidate, the nuisance layer is the exact conditional slice
 //      x2*(x1) = Q_S( (z2 - conj(rho)*x1) / P1 )   (O(1), == conditional ML)
@@ -2695,7 +2726,7 @@ static inline void nr_lbest_pam8_axis_llr(float e, float g, float *llr)
 }
 
 // One target layer of 2-layer 64QAM L-best LLR (scalar float reference).
-//   seed_lambda: 0.0f = ZF seed, = noise_var (float) = MMSE-regularised seed
+//   seed_lambda: 0.0f = ZF seed, = noise_var (Pp units) = unbiased MMSE seed
 //   L:           candidate-set size (1..64); 64 == full search == max-log reference
 static void nr_qam64_llr_2layer_lbest_layer(const c16_t *stream0_in,
                                             const c16_t *stream1_in,
@@ -2721,9 +2752,9 @@ static void nr_qam64_llr_2layer_lbest_layer(const c16_t *stream0_in,
     const float P0 = (float)ch_mag[re].r * (NR_LBEST_SQRT42 / 4.0f);
     const float P1 = (float)ch_mag_i[re].r * (NR_LBEST_SQRT42 / 4.0f);
 
-    // ---- 1. inline ZF/MMSE seed: x_hat1 = ((P1+l) z1 - rho z2) / det ----
-    const float l = seed_lambda;
-    const float det = (P0 + l) * (P1 + l) - (rr * rr + ri * ri);
+    // ---- 1. inline unbiased MMSE seed (l = 0: ZF): x_hat1 = ((P1+l) z1 - rho z2) / (P0 (P1+l) - |rho|^2) ----
+    const float l = seed_lambda + 0.5f * NR_2LAYER_CSI_EPS * (P0 + P1);
+    const float det = P0 * (P1 + l) - (rr * rr + ri * ri);
     const float invdet = det != 0.0f ? 1.0f / det : 0.0f;
     // rho * z2 (complex)
     const float rz2r = rr * z2r - ri * z2i;
@@ -2979,9 +3010,9 @@ void nr_qam256_llr_2layer_lbest(c16_t *stream0_in,
     const float P0 = (float)ch_mag[re].r * (NR_LBEST_SQRT170 / 8.0f);
     const float P1 = (float)ch_mag_i[re].r * (NR_LBEST_SQRT170 / 8.0f);
 
-    // ---- ZF/MMSE seed: x_hat1 = ((P1+l) z1 - rho z2) / det ----
-    const float l = seed_lambda;
-    const float det = (P0 + l) * (P1 + l) - (rr * rr + ri * ri);
+    // ---- unbiased MMSE seed (l = 0: ZF): x_hat1 = ((P1+l) z1 - rho z2) / (P0 (P1+l) - |rho|^2) ----
+    const float l = seed_lambda + 0.5f * NR_2LAYER_CSI_EPS * (P0 + P1);
+    const float det = P0 * (P1 + l) - (rr * rr + ri * ri);
     const float invdet = det != 0.0f ? 1.0f / det : 0.0f;
     const float rz2r = rr * z2r - ri * z2i;
     const float rz2i = rr * z2i + ri * z2r;
@@ -3120,9 +3151,9 @@ void nr_qam16_llr_2layer_lbest(c16_t *stream0_in,
     const float P0 = (float)ch_mag[re].r * (NR_LBEST_SQRT10 / 2.0f);
     const float P1 = (float)ch_mag_i[re].r * (NR_LBEST_SQRT10 / 2.0f);
 
-    // ---- ZF/MMSE seed: x_hat1 = ((P1+l) z1 - rho z2) / det ----
-    const float l = seed_lambda;
-    const float det = (P0 + l) * (P1 + l) - (rr * rr + ri * ri);
+    // ---- unbiased MMSE seed (l = 0: ZF): x_hat1 = ((P1+l) z1 - rho z2) / (P0 (P1+l) - |rho|^2) ----
+    const float l = seed_lambda + 0.5f * NR_2LAYER_CSI_EPS * (P0 + P1);
+    const float det = P0 * (P1 + l) - (rr * rr + ri * ri);
     const float invdet = det != 0.0f ? 1.0f / det : 0.0f;
     const float rz2r = rr * z2r - ri * z2i;
     const float rz2i = rr * z2i + ri * z2r;
@@ -3260,7 +3291,7 @@ static void nr_lbest_2layer_re(double z1r,
   if (L > M)
     L = M;
 
-  const double det = (P0 + lambda) * (P1 + lambda) - (rr * rr + ri * ri);
+  const double det = P0 * (P1 + lambda) - (rr * rr + ri * ri); // unbiased MMSE (lambda = 0: ZF)
   const double invdet = det != 0.0 ? 1.0 / det : 0.0;
   const double estI = ((P1 + lambda) * z1r - (rr * z2r - ri * z2i)) * invdet * sqrtN;
   const double estQ = ((P1 + lambda) * z1i - (rr * z2i + ri * z2r)) * invdet * sqrtN;
@@ -3550,7 +3581,8 @@ static void nr_qam64_llr_2layer_lbest_q15_layer(const c16_t *stream0_in,
                                                 int16_t *stream0_out,
                                                 const c16_t *rho01,
                                                 uint32_t length,
-                                                int L)
+                                                int L,
+                                                float lambda)
 {
   if (L < 1)
     L = 1;
@@ -3568,11 +3600,13 @@ static void nr_qam64_llr_2layer_lbest_q15_layer(const c16_t *stream0_in,
     // recovered channel powers ||h||^2 (for the seed determinant / thresholds)
     const int64_t Pp0 = ((int64_t)cm0 * NR_LBEST_Q_SQRT42_OVER4_Q14) >> 14;
     const int64_t Pp1 = ((int64_t)cm1 * NR_LBEST_Q_SQRT42_OVER4_Q14) >> 14;
+    // unbiased MMSE seed: ZF with Pp1 -> Pp1 + lambda_eff, lambda_eff = lambda + eps (Pp0 + Pp1) / 2
+    const int64_t Pp1s = Pp1 + (int64_t)lrintf(lambda + 0.5f * NR_2LAYER_CSI_EPS * (float)(Pp0 + Pp1));
 
-    // ---- 1. division-free ZF seed: x_hat1 = ((Pp1) z1 - rho z2) / det --------
-    const int64_t det = Pp0 * Pp1 - ((int64_t)rr * rr + (int64_t)ri * ri); // >= 0
-    const int64_t numr = Pp1 * z1r - ((int64_t)rr * z2r - (int64_t)ri * z2i);
-    const int64_t numi = Pp1 * z1i - ((int64_t)rr * z2i + (int64_t)ri * z2r);
+    // ---- 1. division-free MMSE seed: x_hat1 = ((Pp1 + lambda) z1 - rho z2) / det --------
+    const int64_t det = Pp0 * Pp1s - ((int64_t)rr * rr + (int64_t)ri * ri); // >= 0
+    const int64_t numr = Pp1s * z1r - ((int64_t)rr * z2r - (int64_t)ri * z2i);
+    const int64_t numi = Pp1s * z1i - ((int64_t)rr * z2i + (int64_t)ri * z2r);
     // soft level estimate in Q6 (level units * 64); clamp to the 64QAM range.
     int32_t estI_q6 = 0, estQ_q6 = 0;
     if (det > 0) {
@@ -3587,9 +3621,9 @@ static void nr_qam64_llr_2layer_lbest_q15_layer(const c16_t *stream0_in,
       else if (estQ_q6 > 512)
         estQ_q6 = 512;
     }
-    // graded fallback for unspanned bits, in output (float-ref) units: g = 0.5*Peff/42, Peff = det/Pp1
+    // graded fallback for unspanned bits, in output (float-ref) units: g = 0.5*Peff/42, Peff = det/(Pp1 + lambda)
     float axisI[3], axisQ[3];
-    const float g = Pp1 > 0 ? 0.5f * (float)det / (float)Pp1 / 42.0f : 0.0f;
+    const float g = Pp1s > 0 ? 0.5f * (float)det / (float)Pp1s / 42.0f : 0.0f;
     nr_lbest_pam8_axis_llr(estI_q6 / 64.0f, g, axisI);
     nr_lbest_pam8_axis_llr(estQ_q6 / 64.0f, g, axisQ);
 
@@ -3680,7 +3714,7 @@ static void nr_qam64_llr_2layer_lbest_q15_layer(const c16_t *stream0_in,
   }
 }
 
-// Public entry for the fixed-point L-best 64QAM kernel (target layer 0, ZF seed).
+// Public entry for the fixed-point L-best 64QAM kernel (target layer 0, MMSE seed).
 void nr_qam64_llr_2layer_lbest_q15(c16_t *stream0_in,
                                    c16_t *stream1_in,
                                    c16_t *ch_mag,
@@ -3688,9 +3722,10 @@ void nr_qam64_llr_2layer_lbest_q15(c16_t *stream0_in,
                                    int16_t *stream0_out,
                                    c16_t *rho01,
                                    uint32_t length,
-                                   int L)
+                                   int L,
+                                   float lambda)
 {
-  nr_qam64_llr_2layer_lbest_q15_layer(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, L);
+  nr_qam64_llr_2layer_lbest_q15_layer(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, L, lambda);
 }
 
 // ============================================================================
@@ -3739,7 +3774,8 @@ static void nr_qam256_llr_2layer_lbest_q15_layer(const c16_t *stream0_in,
                                                  int16_t *stream0_out,
                                                  const c16_t *rho01,
                                                  uint32_t length,
-                                                 int L)
+                                                 int L,
+                                                 float lambda)
 {
   if (L < 1)
     L = 1;
@@ -3757,11 +3793,13 @@ static void nr_qam256_llr_2layer_lbest_q15_layer(const c16_t *stream0_in,
     // recover channel powers ||h||^2 via cm * sqrt(170)/8
     const int64_t Pp0 = ((int64_t)cm0 * NR_LBEST_Q_SQRT170_OVER8_Q14) >> 14;
     const int64_t Pp1 = ((int64_t)cm1 * NR_LBEST_Q_SQRT170_OVER8_Q14) >> 14;
+    // unbiased MMSE seed: ZF with Pp1 -> Pp1 + lambda_eff, lambda_eff = lambda + eps (Pp0 + Pp1) / 2
+    const int64_t Pp1s = Pp1 + (int64_t)lrintf(lambda + 0.5f * NR_2LAYER_CSI_EPS * (float)(Pp0 + Pp1));
 
-    // ---- 1. division-free ZF seed: x_hat1 = ((Pp1) z1 - rho z2) / det ----
-    const int64_t det = Pp0 * Pp1 - ((int64_t)rr * rr + (int64_t)ri * ri);
-    const int64_t numr = Pp1 * z1r - ((int64_t)rr * z2r - (int64_t)ri * z2i);
-    const int64_t numi = Pp1 * z1i - ((int64_t)rr * z2i + (int64_t)ri * z2r);
+    // ---- 1. division-free MMSE seed: x_hat1 = ((Pp1 + lambda) z1 - rho z2) / det ----
+    const int64_t det = Pp0 * Pp1s - ((int64_t)rr * rr + (int64_t)ri * ri);
+    const int64_t numr = Pp1s * z1r - ((int64_t)rr * z2r - (int64_t)ri * z2i);
+    const int64_t numi = Pp1s * z1i - ((int64_t)rr * z2i + (int64_t)ri * z2r);
     // soft level estimate in Q6 (level units * 64); clamp to ±1024 (head-room above ±15*64=±960)
     int32_t estI_q6 = 0, estQ_q6 = 0;
     if (det > 0) {
@@ -3776,9 +3814,9 @@ static void nr_qam256_llr_2layer_lbest_q15_layer(const c16_t *stream0_in,
       else if (estQ_q6 > 1024)
         estQ_q6 = 1024;
     }
-    // graded fallback for unspanned bits, in output (float-ref) units: g = 0.5*Peff/170, Peff = det/Pp1
+    // graded fallback for unspanned bits, in output (float-ref) units: g = 0.5*Peff/170, Peff = det/(Pp1 + lambda)
     float axisI[4], axisQ[4];
-    const float g = Pp1 > 0 ? 0.5f * (float)det / (float)Pp1 / 170.0f : 0.0f;
+    const float g = Pp1s > 0 ? 0.5f * (float)det / (float)Pp1s / 170.0f : 0.0f;
     nr_lbest_pam16_axis_llr(estI_q6 / 64.0f, g, axisI);
     nr_lbest_pam16_axis_llr(estQ_q6 / 64.0f, g, axisQ);
 
@@ -3873,7 +3911,7 @@ static void nr_qam256_llr_2layer_lbest_q15_layer(const c16_t *stream0_in,
   }
 }
 
-// Public entry for the fixed-point L-best 256QAM kernel (target layer 0, ZF seed).
+// Public entry for the fixed-point L-best 256QAM kernel (target layer 0, MMSE seed).
 // pattern: 0 = 5x5 (25 cand, ±{0,2,4} per axis — full-BLER default)
 //          1 = 3x3 ( 9 cand, ±{0,2}   per axis — analogous to 64QAM default)
 //          2 = 5-plus (5 cand, center + ±2 each axis)
@@ -3885,11 +3923,12 @@ void nr_qam256_llr_2layer_lbest_q15(c16_t *stream0_in,
                                     int16_t *stream0_out,
                                     c16_t *rho01,
                                     uint32_t length,
-                                    int pattern)
+                                    int pattern,
+                                    float lambda)
 {
   static const int pat_L[3] = {25, 9, 5};
   const int L = (pattern >= 0 && pattern <= 2) ? pat_L[pattern] : 256;
-  nr_qam256_llr_2layer_lbest_q15_layer(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, L);
+  nr_qam256_llr_2layer_lbest_q15_layer(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, L, lambda);
 }
 
 // ---- 2-layer 64/256QAM L-best SIMD kernels ----
@@ -3906,12 +3945,13 @@ void nr_qam64_llr_2layer_lbest_q15_simd16(c16_t *stream0_in,
                                           int16_t *stream0_out,
                                           c16_t *rho01,
                                           uint32_t length,
-                                          int pattern)
+                                          int pattern,
+                                          float lambda)
 {
 #if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
-  nr_qam64_llr_2layer_lbest_q15_simd_w128(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern);
+  nr_qam64_llr_2layer_lbest_q15_simd_w128(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda);
 #else
-  nr_qam64_llr_2layer_lbest_q15_simd_w256(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern);
+  nr_qam64_llr_2layer_lbest_q15_simd_w256(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda);
 #endif
 }
 
@@ -3922,12 +3962,76 @@ void nr_qam256_llr_2layer_lbest_q15_simd16(c16_t *stream0_in,
                                            int16_t *stream0_out,
                                            c16_t *rho01,
                                            uint32_t length,
-                                           int pattern)
+                                           int pattern,
+                                           float lambda)
 {
 #if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
-  nr_qam256_llr_2layer_lbest_q15_simd_w128(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern);
+  nr_qam256_llr_2layer_lbest_q15_simd_w128(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda);
 #else
-  nr_qam256_llr_2layer_lbest_q15_simd_w256(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern);
+  nr_qam256_llr_2layer_lbest_q15_simd_w256(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda);
+#endif
+}
+
+#if defined(NR_LBEST_F16)
+// CPUs with FP16 vector arithmetic (ARMv8.2 FP16, AVX512-FP16): the FP16 seed-centred L-best / full ML replaces the
+// fp32 and int16 kernels, at the fp32 quality for less than the int16 cost (OAI_LBEST_F16=0 keeps them, e.g. for
+// comparisons)
+static bool nr_lbest_f16(void)
+{
+  static int on = -1;
+  if (on < 0) {
+    const char *e = getenv("OAI_LBEST_F16");
+#if defined(__aarch64__)
+    const bool cpu = getauxval(AT_HWCAP) & HWCAP_ASIMDHP;
+#else
+    const bool cpu = __builtin_cpu_supports("avx512fp16");
+#endif
+    on = cpu && !(e && atoi(e) == 0);
+  }
+  return on;
+}
+#endif
+
+bool nr_lbest_f16_enabled(void)
+{
+#if defined(NR_LBEST_F16)
+  return nr_lbest_f16();
+#else
+  return false;
+#endif
+}
+
+void nr_qam64_llr_2layer_lbest_f32_simd16(c16_t *stream0_in,
+                                          c16_t *stream1_in,
+                                          c16_t *ch_mag,
+                                          c16_t *ch_mag_i,
+                                          int16_t *stream0_out,
+                                          c16_t *rho01,
+                                          uint32_t length,
+                                          int pattern,
+                                          float lambda)
+{
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
+  nr_qam64_llr_2layer_lbest_f32_simd_w128(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda);
+#else
+  nr_qam64_llr_2layer_lbest_f32_simd_w256(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda);
+#endif
+}
+
+void nr_qam256_llr_2layer_lbest_f32_simd16(c16_t *stream0_in,
+                                           c16_t *stream1_in,
+                                           c16_t *ch_mag,
+                                           c16_t *ch_mag_i,
+                                           int16_t *stream0_out,
+                                           c16_t *rho01,
+                                           uint32_t length,
+                                           int pattern,
+                                           float lambda)
+{
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
+  nr_qam256_llr_2layer_lbest_f32_simd_w128(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda);
+#else
+  nr_qam256_llr_2layer_lbest_f32_simd_w256(stream0_in, stream1_in, ch_mag, ch_mag_i, stream0_out, rho01, length, pattern, lambda);
 #endif
 }
 
@@ -3941,7 +4045,8 @@ void nr_compute_ML_llr(c16_t *rxdataF_comp0,
                        c16_t *rho1,
                        uint32_t nb_re,
                        uint8_t mod_order,
-                       int lbest)
+                       int lbest,
+                       float lambda)
 {
   switch (mod_order) {
     case 2:
@@ -3954,368 +4059,134 @@ void nr_compute_ML_llr(c16_t *rxdataF_comp0,
       nr_qam16_llr_2layer(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re);
       break;
     case 6:
-      // 2-layer 64QAM. lbest (gNB pusch_mimo_receiver = "lbest", the default) runs the reduced-search
-      // kernel (nr_qam64_llr_2layer_lbest_q15_simd16), which tracks full ML on 3GPP TDL at a fraction
-      // of the cost (see nr_mimo_lbest_detector.md sec. 6a); otherwise the full ML search
-      // (nr_qam64_llr_2layer).
-      if (lbest) {
-        // pattern 0: 3x3 candidate window
-        nr_qam64_llr_2layer_lbest_q15_simd16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, 0);
-        nr_qam64_llr_2layer_lbest_q15_simd16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, 0);
-      } else {
-        nr_qam64_llr_2layer(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re);
-        nr_qam64_llr_2layer(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re);
+      // 2-layer 64QAM. lbest (gNB pusch_mimo_receiver = "lbest", or "auto" with 2 Rx) runs the reduced search with the
+      // 3x3 window around the MMSE seed, widened to the full grid on low-SINR REs (NR_LBEST_WIDE_SINR64), which
+      // tracks full ML on 3GPP TDL at a fraction of the cost (see nr_mimo_lbest_detector.md sec. 6a); ml the full
+      // 8x8 grid. Both use the fp32 metric: the int16 kernels'
+      // 1/8-scale metric flips small-|LLR| bits with 2 Rx at high SNR (UL MCS 27, 15 LDPC iterations: full ML 92%
+      // -> 96% and 3x3 86% -> 88% throughput at 30 dB), at the same cost for the 3x3 search and ~2x for full ML.
+#if defined(NR_LBEST_F16)
+      if (nr_lbest_f16()) {
+        nr_qam64_llr_2layer_lbest_f16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, lbest ? 1 : 3, lambda);
+        nr_qam64_llr_2layer_lbest_f16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, lbest ? 1 : 3, lambda);
+      } else
+#endif
+      {
+        nr_qam64_llr_2layer_lbest_f32_simd16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, lbest ? 1 : 3, lambda);
+        nr_qam64_llr_2layer_lbest_f32_simd16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, lbest ? 1 : 3, lambda);
       }
-      // 64QAM: the metric runs one bit hotter (nr_ml_llr_maxh_off(6, .) = -2 / -3) to keep int16 precision
-      // in the search (cooler input costs ~1 dB ML / ~2 dB L-best at MCS 27); cool the LLRs back by
-      // one bit for the LDPC int8 input (the hot output clips and loses ~0.5 dB at low SNR, MCS 20).
+      // 64QAM: the input runs one bit hot (nr_ml_llr_maxh_off(6, .) = -2 / -3, tuned with the former int16
+      // search); cool the LLRs back by one bit for the LDPC int8 input (the hot output clips and loses
+      // ~0.5 dB at low SNR, MCS 20).
       nr_llr_srai((int16_t *)llr_layers0, nb_re * 6, 1);
       nr_llr_srai((int16_t *)llr_layers1, nb_re * 6, 1);
       break;
     case 8:
-      // 2-layer 256QAM. Default = reduced-search L-best with the 3x3/9-candidate pattern, which
-      // matches the full 256-candidate max-log ML in coded BLER (verified on TDL-A, gNB + UE) at a
-      // ~28x candidate reduction. ml runs the full 16x16 grid (pattern 3) = exact max-log ML.
-      {
-        const int pat256 = lbest ? 1 : 3;
-        nr_qam256_llr_2layer_lbest_q15_simd16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, pat256);
-        nr_qam256_llr_2layer_lbest_q15_simd16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, pat256);
+      // 2-layer 256QAM. lbest = reduced search with the 3x3/9-candidate window, which matches the full
+      // 256-candidate max-log ML in coded BLER (TDL-A, gNB + UE) at ~28x fewer candidates; ml = the full
+      // 16x16 grid. The int16 kernel carries the metric at 1/4 scale (4 LLR units per step plus mulhi
+      // truncations), which flips the sign of small-|LLR| bits: 0.2-0.6 dB at 70% throughput for MCS 20-26
+      // and ~1.4 dB at MCS 27 (4 RX), ~1 dB at 2 RX. The fp32-metric kernel tracks the float reference. It
+      // costs ~16% more for the 3x3 search (lbest == 2: pusch_mimo_hires / --pdsch-mimo-hires) and is ~30%
+      // cheaper for the full grid (per-axis max-log), which therefore always uses it. CPUs with FP16 vector
+      // arithmetic run the FP16 kernel for all three, at the fp32 quality and below the int16 cost.
+#if defined(NR_LBEST_F16)
+      if (nr_lbest_f16()) {
+        const int pat = lbest ? 1 : 3;
+        nr_qam256_llr_2layer_lbest_f16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, pat, lambda);
+        nr_qam256_llr_2layer_lbest_f16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, pat, lambda);
+      } else
+#endif
+      if (lbest == 1) {
+        nr_qam256_llr_2layer_lbest_q15_simd16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, 1, lambda);
+        nr_qam256_llr_2layer_lbest_q15_simd16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, 1, lambda);
+      } else {
+        const int pat = lbest ? 1 : 3;
+        nr_qam256_llr_2layer_lbest_f32_simd16(rxdataF_comp0, rxdataF_comp1, ch_mag0, ch_mag1, llr_layers0, rho0, nb_re, pat, lambda);
+        nr_qam256_llr_2layer_lbest_f32_simd16(rxdataF_comp1, rxdataF_comp0, ch_mag1, ch_mag0, llr_layers1, rho1, nb_re, pat, lambda);
       }
       break;
     default:
       AssertFatal(1 == 0, "nr_compute_ML_llr: invalid mod_order, Qm = %d\n", mod_order);
   }
 }
-// Zero Forcing Rx function: nr_det_HhH()
-static void nr_det_HhH(c16_t *after_mf_00, // a
-                       c16_t *after_mf_01, // b
-                       c16_t *after_mf_10, // c
-                       c16_t *after_mf_11, // d
-                       uint32_t *det_fin, // 1/ad-bc
-                       unsigned short nb_rb)
+// 2-layer linear MMSE, scalar float reference of nr_llr_2layer_mmse_simd (and its tail below one SIMD block):
+// unbiased MMSE estimate + piecewise-linear per-axis Gray-PAM LLRs, 4 g v_b, g = 0.5 * Peff / K.
+void nr_llr_2layer_mmse_ref(const c16_t *z0,
+                            const c16_t *z1,
+                            const c16_t *g00,
+                            const c16_t *g11,
+                            const c16_t *rho01,
+                            int16_t *out,
+                            uint32_t length,
+                            int mod_order,
+                            float lambda)
 {
-  simde__m128i *after_mf_00_128, *after_mf_01_128, *after_mf_10_128, *after_mf_11_128, ad_re_128, bc_re_128; // ad_im_128,
-                                                                                                             // bc_im_128;
-  simde__m128i *det_fin_128, det_re_128; // det_im_128, tmp_det0, tmp_det1;
-
-  after_mf_00_128 = (simde__m128i *)after_mf_00;
-  after_mf_01_128 = (simde__m128i *)after_mf_01;
-  after_mf_10_128 = (simde__m128i *)after_mf_10;
-  after_mf_11_128 = (simde__m128i *)after_mf_11;
-
-  det_fin_128 = (simde__m128i *)det_fin;
-
-  for (unsigned short rb = 0; rb < 3 * nb_rb; rb++) {
-    // complex multiplication (I_a+jQ_a)(I_d+jQ_d) = (I_aI_d - Q_aQ_d) + j(Q_aI_d + I_aQ_d)
-    // The imag part is often zero, we compute only the real part
-    ad_re_128 = simde_mm_madd_epi16(oai_mm_conj(after_mf_00_128[0]), after_mf_11_128[0]); // Re: I_a0*I_d0 - Q_a1*Q_d1
-    // ad_im_128 = simde_mm_madd_epi16(oai_mm_swap(after_mf_00_128[0]),after_mf_11_128[0]);//Im: (Q_aI_d + I_aQ_d)
-
-    // complex multiplication (I_b+jQ_b)(I_c+jQ_c) = (I_bI_c - Q_bQ_c) + j(Q_bI_c + I_bQ_c)
-    // The imag part is often zero, we compute only the real part
-    bc_re_128 = simde_mm_madd_epi16(oai_mm_conj(after_mf_01_128[0]), after_mf_10_128[0]); // Re: I_b0*I_c0 - Q_b1*Q_c1
-    // bc_im_128 = simde_mm_madd_epi16(oai_mm_swap(after_mf_01_128[0]),after_mf_10_128[0]);//Im: (Q_bI_c + I_bQ_c)
-
-    det_re_128 = simde_mm_sub_epi32(ad_re_128, bc_re_128);
-    // det_im_128 = simde_mm_sub_epi32(ad_im_128, bc_im_128);
-
-    // det in Q30 format
-    det_fin_128[0] = simde_mm_abs_epi32(det_re_128);
-
-#ifdef DEBUG_DLSCH_DEMOD
-    printf("\n Computing det_HhH_inv \n");
-    // print_ints("det_re_128:",(int32_t*)&det_re_128);
-    // print_ints("det_im_128:",(int32_t*)&det_im_128);
-    print_ints("det_fin_128:", (int32_t *)&det_fin_128[0]);
-#endif
-    det_fin_128 += 1;
-    after_mf_00_128 += 1;
-    after_mf_01_128 += 1;
-    after_mf_10_128 += 1;
-    after_mf_11_128 += 1;
-  }
-}
-
-static simde__m128i nr_comp_muli_sum(simde__m128i input_x,
-                                     simde__m128i input_y,
-                                     simde__m128i input_w,
-                                     simde__m128i input_z,
-                                     simde__m128i det)
-{
-  // complex multiplication (x_re + jx_im)*(y_re + jy_im) = (x_re*y_re - x_im*y_im) + j(x_im*y_re + x_re*y_im)
-  // complex multiplication (w_re + jw_im)*(z_re + jz_im) = (w_re*z_re - w_im*z_im) + j(w_im*z_re + w_re*z_im)
-  // the real part
-  simde__m128i xy_re_128 = simde_mm_madd_epi16(oai_mm_conj(input_x), input_y); // Re: (x_re*y_re - x_im*y_im)
-  simde__m128i wz_re_128 = simde_mm_madd_epi16(oai_mm_conj(input_w), input_z); // Re: (w_re*z_re - w_im*z_im)
-  xy_re_128 = simde_mm_sub_epi32(xy_re_128, wz_re_128);
-
-  // the imag part
-  simde__m128i xy_im_128 = simde_mm_madd_epi16(oai_mm_swap(input_x), input_y); // Im: (x_im*y_re + x_re*y_im)
-  simde__m128i wz_im_128 = simde_mm_madd_epi16(oai_mm_swap(input_w), input_z); // Im: (w_im*z_re + w_re*z_im)
-  xy_im_128 = simde_mm_sub_epi32(xy_im_128, wz_im_128);
-
-  // print_ints("rx_re:",(int32_t*)&xy_re_128[0]);
-  // print_ints("rx_Img:",(int32_t*)&xy_im_128[0]);
-  // divide by matrix det and convert back to Q15 before packing
-  uint64_t sum_det = 0;
-  for (int k = 0; k < 4; k++) {
-    sum_det += (((uint32_t *)&det)[k]);
-  }
-  // Add bias to reduce rounding error
-  sum_det = (sum_det + 2) >> 2;
-
-  int b = log2_approx(sum_det) - 8;
-  if (b > 0) {
-    xy_re_128 = simde_mm_srai_epi32(xy_re_128, b);
-    xy_im_128 = simde_mm_srai_epi32(xy_im_128, b);
-  } else {
-    // shift count in a register: on Arm, slli maps to vshlq_n, which clang only accepts with a constant count
-    const simde__m128i shift = simde_mm_cvtsi32_si128(-b);
-    xy_re_128 = simde_mm_sll_epi32(xy_re_128, shift);
-    xy_im_128 = simde_mm_sll_epi32(xy_im_128, shift);
-  }
-
-  simde__m128i output = oai_mm_pack(xy_re_128, xy_im_128);
-
-  return (output);
-}
-
-// MMSE Rx function: nr_mmse_2layers(). File-local: the only caller is nr_compute_MMSE_llr below;
-// both the UE and gNB reach the 2-layer MMSE exclusively through that fused entry point.
-static uint8_t nr_mmse_2layers(c16_t **rxdataF_comp,
-                               uint32_t buffer_length,
-                               uint32_t pdsch_buf_size_max,
-                               int nb_rx_ant,
-                               int nb_layers,
-                               c16_t ch_mag[nb_layers][pdsch_buf_size_max],
-                               c16_t ch_magb[nb_layers][pdsch_buf_size_max],
-                               c16_t ch_magc[nb_layers][pdsch_buf_size_max],
-                               c16_t ch_estimates_ext[][nb_rx_ant][buffer_length],
-                               unsigned short nb_rb,
-                               unsigned char mod_order,
-                               int shift,
-                               unsigned char symbol,
-                               int length,
-                               uint32_t noise_var,
-                               c16_t *rho00,
-                               c16_t *rho01,
-                               c16_t *rho10,
-                               c16_t *rho11)
-{
-  uint32_t nb_rb_0 = length / 12 + ((length % 12) ? 1 : 0);
-
-  /* we need at least alignment to 16 bytes, let's put 32 to be sure
-   * (maybe not necessary but doesn't hurt)
-   */
-  c16_t af_mf_00[12 * nb_rb] __attribute__((aligned(32)));
-  c16_t af_mf_01[12 * nb_rb] __attribute__((aligned(32)));
-  c16_t af_mf_10[12 * nb_rb] __attribute__((aligned(32)));
-  c16_t af_mf_11[12 * nb_rb] __attribute__((aligned(32)));
-  uint32_t determ_fin[12 * nb_rb] __attribute__((aligned(32)));
-
-  // H^H H (scaled by 1/2^shift) is the 2x2 Gram already computed by the channel compensation
-  // (rho), for any number of RX antennas.
-  AssertFatal(rho00 && rho01 && rho10 && rho11, "nr_mmse_2layers needs the Gram (rho) from the channel compensation\n");
-  const size_t nbytes = (size_t)(12 * nb_rb_0) * sizeof(c16_t);
-  memcpy(af_mf_00, rho00, nbytes);
-  memcpy(af_mf_01, rho01, nbytes);
-  memcpy(af_mf_10, rho10, nbytes);
-  memcpy(af_mf_11, rho11, nbytes);
-
-  // Add noise_var such that: H^h * H + noise_var * I
-  if (noise_var != 0) {
-    simde__m128i nvar_128i = simde_mm_set1_epi32(noise_var >> shift);
-    simde__m128i *af_mf_00_128i = (simde__m128i *)af_mf_00;
-    simde__m128i *af_mf_11_128i = (simde__m128i *)af_mf_11;
-    for (int k = 0; k < 3 * nb_rb_0; k++) {
-      af_mf_00_128i[0] = simde_mm_add_epi32(af_mf_00_128i[0], nvar_128i);
-      af_mf_11_128i[0] = simde_mm_add_epi32(af_mf_11_128i[0], nvar_128i);
-      af_mf_00_128i++;
-      af_mf_11_128i++;
-    }
-  }
-
-  // det_HhH = ad -bc
-  nr_det_HhH(af_mf_00, // a
-             af_mf_01, // b
-             af_mf_10, // c
-             af_mf_11, // d
-             determ_fin,
-             nb_rb_0);
-  /* 2- Compute the channel matrix inversion **********************************
-   *
-   *    |(conj_H_00xH_00+conj_H_10xH_10)   (conj_H_00xH_01+conj_H_10xH_11)|
-   * A= |                                                                 |
-   *    |(conj_H_01xH_00+conj_H_11xH_10)   (conj_H_01xH_01+conj_H_11xH_11)|
-   *
-   *
-   *
-   *inv(A) =(1/det)*[d  -b
-   *                 -c  a]
-   *
-   *
-   **************************************************************************/
-  simde__m128i *ch_mag128_0 = NULL, *ch_mag128b_0 = NULL, *ch_mag128c_0 = NULL; // Layer 0
-  simde__m128i *ch_mag128_1 = NULL, *ch_mag128b_1 = NULL, *ch_mag128c_1 = NULL; // Layer 1
-  simde__m128i mmtmpD0, mmtmpD1, mmtmpD2, mmtmpD3;
-  simde__m128i QAM_amp128 = {0}, QAM_amp128b = {0}, QAM_amp128c = {0};
-
-  simde__m128i *determ_fin_128 = (simde__m128i *)&determ_fin[0];
-
-  simde__m128i *after_mf_a_128 = (simde__m128i *)af_mf_00;
-  simde__m128i *after_mf_b_128 = (simde__m128i *)af_mf_01;
-  simde__m128i *after_mf_c_128 = (simde__m128i *)af_mf_10;
-  simde__m128i *after_mf_d_128 = (simde__m128i *)af_mf_11;
-
-  simde__m128i *rxdataF_comp128_0 = (simde__m128i *)&rxdataF_comp[0][symbol * buffer_length];
-  simde__m128i *rxdataF_comp128_1 = (simde__m128i *)&rxdataF_comp[1][symbol * buffer_length];
-
-  if (mod_order > 2) {
-    if (mod_order == 4) {
-      QAM_amp128 = simde_mm_set1_epi16(QAM16_n1); // 2/sqrt(10)
-      QAM_amp128b = simde_mm_setzero_si128();
-      QAM_amp128c = simde_mm_setzero_si128();
-    } else if (mod_order == 6) {
-      QAM_amp128 = simde_mm_set1_epi16(QAM64_n1); // 4/sqrt{42}
-      QAM_amp128b = simde_mm_set1_epi16(QAM64_n2); // 2/sqrt{42}
-      QAM_amp128c = simde_mm_setzero_si128();
-    } else if (mod_order == 8) {
-      QAM_amp128 = simde_mm_set1_epi16(QAM256_n1);
-      QAM_amp128b = simde_mm_set1_epi16(QAM256_n2);
-      QAM_amp128c = simde_mm_set1_epi16(QAM256_n3);
-    }
-    ch_mag128_0 = (simde__m128i *)ch_mag[0];
-    ch_mag128b_0 = (simde__m128i *)ch_magb[0];
-    ch_mag128c_0 = (simde__m128i *)ch_magc[0];
-    ch_mag128_1 = (simde__m128i *)ch_mag[1];
-    ch_mag128b_1 = (simde__m128i *)ch_magb[1];
-    ch_mag128c_1 = (simde__m128i *)ch_magc[1];
-  }
-
-  for (int rb = 0; rb < 3 * nb_rb_0; rb++) {
-    // Magnitude computation
-    if (mod_order > 2) {
-      uint64_t sum_det = 0;
-      for (int k = 0; k < 4; k++) {
-        sum_det += (((uint32_t *)&determ_fin_128[0])[k]);
+  const int nb = mod_order / 2;
+  static const float sqK[5] = {0, 1.4142135623730951f, 3.1622776601683795f, 6.48074069840786f, 13.038404810405298f};
+  static const float K[5] = {0, 2.0f, 10.0f, 42.0f, 170.0f};
+  for (uint32_t re = 0; re < length; re++) {
+    const float P0 = g00[re].r, P1s = (float)g11[re].r + lambda + 0.5f * NR_2LAYER_CSI_EPS * (P0 + g11[re].r);
+    const float rr = rho01[re].r, ri = rho01[re].i;
+    float det = P0 * P1s - (rr * rr + ri * ri);
+    det = det > 1.0f ? det : 1.0f;
+    const float numr = P1s * z0[re].r - (rr * z1[re].r - ri * z1[re].i);
+    const float numi = P1s * z0[re].i - (rr * z1[re].i + ri * z1[re].r);
+    const float est[2] = {numr / det * sqK[nb], numi / det * sqK[nb]};
+    const float g4 = 2.0f / K[nb] * (det / (P1s > 1.0f ? P1s : 1.0f));
+    for (int ax = 0; ax < 2; ax++) {
+      float v = est[ax];
+      for (int b = 0; b < nb; b++) {
+        if (b > 0)
+          v = (float)(1 << (nb - b)) - fabsf(v);
+        float l = g4 * v;
+        l = l > 32767.0f ? 32767.0f : (l < -32768.0f ? -32768.0f : l);
+        out[re * mod_order + 2 * b + ax] = (int16_t)lrintf(l);
       }
-      // Add bias to reduce rounding error
-      sum_det = (sum_det + 2) >> 2;
-
-      int b = log2_approx(sum_det) - 8;
-      if (b > 0) {
-        mmtmpD2 = simde_mm_srai_epi32(determ_fin_128[0], b);
-      } else {
-        mmtmpD2 = simde_mm_sll_epi32(determ_fin_128[0], simde_mm_cvtsi32_si128(-b));
-      }
-      mmtmpD3 = simde_mm_unpacklo_epi32(mmtmpD2, mmtmpD2);
-      mmtmpD2 = simde_mm_unpackhi_epi32(mmtmpD2, mmtmpD2);
-      mmtmpD2 = simde_mm_packs_epi32(mmtmpD3, mmtmpD2);
-
-      // Layer 0
-      ch_mag128_0[0] = mmtmpD2;
-      ch_mag128b_0[0] = mmtmpD2;
-      ch_mag128c_0[0] = mmtmpD2;
-      ch_mag128_0[0] = simde_mm_mulhi_epi16(ch_mag128_0[0], QAM_amp128);
-      ch_mag128_0[0] = simde_mm_slli_epi16(ch_mag128_0[0], 1);
-      ch_mag128b_0[0] = simde_mm_mulhi_epi16(ch_mag128b_0[0], QAM_amp128b);
-      ch_mag128b_0[0] = simde_mm_slli_epi16(ch_mag128b_0[0], 1);
-      ch_mag128c_0[0] = simde_mm_mulhi_epi16(ch_mag128c_0[0], QAM_amp128c);
-      ch_mag128c_0[0] = simde_mm_slli_epi16(ch_mag128c_0[0], 1);
-
-      // Layer 1
-      ch_mag128_1[0] = mmtmpD2;
-      ch_mag128b_1[0] = mmtmpD2;
-      ch_mag128c_1[0] = mmtmpD2;
-      ch_mag128_1[0] = simde_mm_mulhi_epi16(ch_mag128_1[0], QAM_amp128);
-      ch_mag128_1[0] = simde_mm_slli_epi16(ch_mag128_1[0], 1);
-      ch_mag128b_1[0] = simde_mm_mulhi_epi16(ch_mag128b_1[0], QAM_amp128b);
-      ch_mag128b_1[0] = simde_mm_slli_epi16(ch_mag128b_1[0], 1);
-      ch_mag128c_1[0] = simde_mm_mulhi_epi16(ch_mag128c_1[0], QAM_amp128c);
-      ch_mag128c_1[0] = simde_mm_slli_epi16(ch_mag128c_1[0], 1);
     }
-
-    // multiply by channel Inv
-    // rxdataF_zf128_0 = rxdataF_comp128_0*d - b*rxdataF_comp128_1
-    // rxdataF_zf128_1 = rxdataF_comp128_1*a - c*rxdataF_comp128_0
-    // printf("layer_1 \n");
-    mmtmpD0 = nr_comp_muli_sum(rxdataF_comp128_0[0], after_mf_d_128[0], rxdataF_comp128_1[0], after_mf_b_128[0], determ_fin_128[0]);
-
-    // printf("layer_2 \n");
-    mmtmpD1 = nr_comp_muli_sum(rxdataF_comp128_1[0], after_mf_a_128[0], rxdataF_comp128_0[0], after_mf_c_128[0], determ_fin_128[0]);
-
-    rxdataF_comp128_0[0] = mmtmpD0;
-    rxdataF_comp128_1[0] = mmtmpD1;
-
-#ifdef DEBUG_DLSCH_DEMOD
-    printf("\n Rx signal after ZF l%d rb%d\n", symbol, rb);
-    print_shorts(" Rx layer 1:", (int16_t *)&rxdataF_comp128_0[0]);
-    print_shorts(" Rx layer 2:", (int16_t *)&rxdataF_comp128_1[0]);
-#endif
-    determ_fin_128 += 1;
-    ch_mag128_0 += 1;
-    ch_mag128_1 += 1;
-    ch_mag128b_0 += 1;
-    ch_mag128b_1 += 1;
-    ch_mag128c_0 += 1;
-    ch_mag128c_1 += 1;
-    rxdataF_comp128_0 += 1;
-    rxdataF_comp128_1 += 1;
-    after_mf_a_128 += 1;
-    after_mf_b_128 += 1;
-    after_mf_c_128 += 1;
-    after_mf_d_128 += 1;
   }
-  return (0);
 }
 
-// Fused 2-layer linear MMSE receiver + scalar LLR (the L=1 case of the unified detector). Does the
-// Gram-fed (rho) 2x2 MMSE equalization (nr_mmse_2layers) followed by the per-layer scalar LLR, in one
-// call. Shared by the UE (pass symbol=0 with pre-offset rxdataF_comp) and the gNB (pass symbol; the
-// symbol*buffer_length offset is applied internally). Replaces the separate {equalize + scalar LLR}.
-uint8_t nr_compute_MMSE_llr(c16_t **rxdataF_comp,
-                            uint32_t buffer_length,
-                            uint32_t pdsch_buf_size_max,
-                            int nb_rx_ant,
-                            int nb_layers,
-                            c16_t ch_mag[nb_layers][pdsch_buf_size_max],
-                            c16_t ch_magb[nb_layers][pdsch_buf_size_max],
-                            c16_t ch_magc[nb_layers][pdsch_buf_size_max],
-                            c16_t ch_estimates_ext[][nb_rx_ant][buffer_length],
-                            unsigned short nb_rb,
-                            unsigned char mod_order,
-                            int shift,
-                            unsigned char symbol,
-                            int length,
-                            uint32_t noise_var,
-                            c16_t *rho00,
-                            c16_t *rho01,
-                            c16_t *rho10,
-                            c16_t *rho11,
-                            int16_t **llr)
+static void nr_llr_2layer_mmse(const c16_t *z0,
+                               const c16_t *z1,
+                               const c16_t *g00,
+                               const c16_t *g11,
+                               const c16_t *rho01,
+                               int16_t *out,
+                               uint32_t length,
+                               int mod_order,
+                               float lambda)
 {
-  const uint8_t ret = nr_mmse_2layers(rxdataF_comp,
-                                      buffer_length,
-                                      pdsch_buf_size_max,
-                                      nb_rx_ant,
-                                      nb_layers,
-                                      ch_mag,
-                                      ch_magb,
-                                      ch_magc,
-                                      ch_estimates_ext,
-                                      nb_rb,
-                                      mod_order,
-                                      shift,
-                                      symbol,
-                                      length,
-                                      noise_var,
-                                      rho00,
-                                      rho01,
-                                      rho10,
-                                      rho11);
-  for (int l = 0; l < nb_layers; l++)
-    nr_compute_llr(&rxdataF_comp[l][symbol * buffer_length], ch_mag[l], ch_magb[l], ch_magc[l], llr[l], length, symbol, mod_order);
-  return ret;
+#if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
+  nr_llr_2layer_mmse_simd_w128(z0, z1, g00, g11, rho01, out, length, mod_order, lambda);
+#else
+  nr_llr_2layer_mmse_simd_w256(z0, z1, g00, g11, rho01, out, length, mod_order, lambda);
+#endif
+}
+
+// 2-layer linear MMSE receiver: the L = 1 member of the L-best detector family (same unbiased MMSE estimate as
+// the L-best seed, piecewise-linear per-axis LLRs at the max-log scale), for all modulation orders.
+void nr_compute_MMSE_llr(c16_t *comp0,
+                         c16_t *comp1,
+                         c16_t *rho00,
+                         c16_t *rho01,
+                         c16_t *rho10,
+                         c16_t *rho11,
+                         int16_t *llr_layer0,
+                         int16_t *llr_layer1,
+                         uint32_t nb_re,
+                         uint8_t mod_order,
+                         float lambda)
+{
+  nr_llr_2layer_mmse(comp0, comp1, rho00, rho11, rho01, llr_layer0, nb_re, mod_order, lambda);
+  nr_llr_2layer_mmse(comp1, comp0, rho11, rho00, rho10, llr_layer1, nb_re, mod_order, lambda);
+  // the output scaling of nr_compute_ML_llr (its QPSK and 64QAM kernels), so that both receivers share the
+  // nr_ml_llr_maxh_off table
+  const int shift = mod_order == 2 ? 4 : (mod_order == 6 ? 1 : 0);
+  if (shift) {
+    nr_llr_srai(llr_layer0, nb_re * mod_order, shift);
+    nr_llr_srai(llr_layer1, nb_re * mod_order, shift);
+  }
 }
 
 //----------------------------------------------------------------------------------------------

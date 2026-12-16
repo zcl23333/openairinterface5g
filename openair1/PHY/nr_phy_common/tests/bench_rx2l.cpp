@@ -14,27 +14,8 @@ extern "C" {
 // (L>=full reproduces the exact max-log ML search); seed_lambda unused here.
 void nr_qam64_llr_2layer_lbest(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
 void nr_qam256_llr_2layer_lbest(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
-void nr_compute_ML_llr(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, int16_t *, c16_t *, c16_t *, uint32_t, uint8_t, int);
-uint8_t nr_compute_MMSE_llr(c16_t **,
-                            uint32_t,
-                            uint32_t,
-                            int,
-                            int,
-                            c16_t *,
-                            c16_t *,
-                            c16_t *,
-                            c16_t *,
-                            unsigned short,
-                            unsigned char,
-                            int,
-                            unsigned char,
-                            int,
-                            uint32_t,
-                            c16_t *,
-                            c16_t *,
-                            c16_t *,
-                            c16_t *,
-                            int16_t **);
+void nr_compute_ML_llr(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, int16_t *, c16_t *, c16_t *, uint32_t, uint8_t, int, float);
+void nr_compute_MMSE_llr(c16_t *, c16_t *, c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, int16_t *, uint32_t, uint8_t, float);
 }
 #include "openair1/PHY/TOOLS/phy_test_tools.hpp"
 #include <random>
@@ -42,12 +23,13 @@ uint8_t nr_compute_MMSE_llr(c16_t **,
 // Per-slot (12 data symbols) cost of the 2-layer PUSCH LLR stage, from the matched-filter output
 // on: ML / L-best = nr_compute_ML_llr (full search / reduced search), MMSE = nr_compute_MMSE_llr
 // (Gram-fed 2x2 equalization + scalar LLR). All consume the same rxdataF_comp/ch_mag/rho that channel
-// compensation produces. usage: bench_rx2l ml|lbest|mmse [Qm]
+// compensation produces. usage: bench_rx2l ml|lbest|lbesthr|mmse [Qm]
 int main(int argc, char **argv)
 {
   logInit();
   const bool mmse = argc > 1 && !strcmp(argv[1], "mmse");
-  const bool lbest = argc > 1 && !strcmp(argv[1], "lbest");
+  // lbesthr: L-best with the fp32 256QAM metric (pusch_mimo_hires)
+  const int lbest = argc > 1 && !strcmp(argv[1], "lbesthr") ? 2 : (argc > 1 && !strcmp(argv[1], "lbest") ? 1 : 0);
   const int qm = argc > 2 ? atoi(argv[2]) : 6, nsym = 12, iters = 300;
   for (uint32_t nb_re : {1272u, 3276u}) {
     const uint32_t B = (nb_re + 64 + 15) & ~15u; // layer-1 slices (base + B) must stay 64-byte aligned
@@ -70,31 +52,12 @@ int main(int argc, char **argv)
     for (int it = 0; it < iters; it++) {
       double us = 0;
       for (int s = 0; s < nsym; s++) {
-        memcpy(w0.data(), s0.data(), B * sizeof(c16_t)); // MMSE equalizes in place
+        memcpy(w0.data(), s0.data(), B * sizeof(c16_t));
         memcpy(w1.data(), s1.data(), B * sizeof(c16_t));
         c16_t *comp[2] = {w0.data(), w1.data()};
         auto a = std::chrono::steady_clock::now();
         if (mmse)
-          nr_compute_MMSE_llr(comp,
-                              B,
-                              B,
-                              4,
-                              2,
-                              mag.data(),
-                              magb.data(),
-                              magc.data(),
-                              chF.data(),
-                              nb_re / 12,
-                              qm,
-                              12,
-                              0,
-                              nb_re,
-                              100,
-                              r00.data(),
-                              r01.data(),
-                              r10.data(),
-                              r11.data(),
-                              llr);
+          nr_compute_MMSE_llr(comp[0], comp[1], r00.data(), r01.data(), r10.data(), r11.data(), llr[0], llr[1], nb_re, qm, 100);
         else
           nr_compute_ML_llr(w0.data(),
                             w1.data(),
@@ -106,7 +69,7 @@ int main(int argc, char **argv)
                             r10.data(),
                             nb_re,
                             qm,
-                            lbest);
+                            lbest, 0);
         auto b = std::chrono::steady_clock::now();
         us += std::chrono::duration<double, std::micro>(b - a).count();
       }
@@ -114,7 +77,7 @@ int main(int argc, char **argv)
     }
     std::sort(t.begin(), t.end());
     printf("%-7s Qm=%d nb_re=%5u  median %8.1f us/slot  min %8.1f\n",
-           mmse ? "MMSE" : (lbest ? "L-best" : "ML"),
+           mmse ? "MMSE" : (lbest == 2 ? "L-best-hr" : (lbest ? "L-best" : "ML")),
            qm,
            nb_re,
            t[t.size() / 2],

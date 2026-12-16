@@ -17,6 +17,10 @@ void nr_256qam_llr(const c16_t *rxdataF_comp,
                    int16_t *llr,
                    uint32_t nb_re);
 
+/// right shift of the combined int16 codeword LLRs into the int8 LDPC decoder input (llr_shift of
+/// nrLDPC_TB_decoding_parameters_t) for the LLR units of the demappers here
+int nr_llr8_shift(int mod_order, int nb_layers);
+
 /**
  * @brief Mod-order-dependent LLR-hotness offset for the 2-layer near-ML/L-best log2_maxh.
  *
@@ -26,7 +30,33 @@ void nr_256qam_llr(const c16_t *rxdataF_comp,
  * lbest: the reduced-search L-best kernel is used (64QAM wants one bit cooler than full ML).
  */
 int nr_ml_llr_maxh_off(int mod_order, int lbest);
-int nr_mmse_llr_maxh_off(int mod_order);
+/// L-best / MMSE seed regularization (noise variance in the compensated Pp/rho units) for log2_maxh = shift
+float nr_2layer_seed_lambda(uint32_t nvar, int shift);
+/// the 2-layer 64/256QAM L-best / full ML run in FP16 (aarch64 CPUs with FP16 vector arithmetic, OAI_LBEST_F16 != 0)
+bool nr_lbest_f16_enabled(void);
+/// Channel-estimation error relative to the channel power. The 2-layer MMSE seeds and the MMSE receiver regularize
+/// with lambda + eps * (P0 + P1) / 2 per RE: at high SNR this error, not the thermal noise, limits the linear
+/// estimate (TDL-A, 2 Rx, 64QAM MCS 27: +3-5 points of L-best throughput at 26-30 dB; neutral with 4 Rx).
+#define NR_2LAYER_CSI_EPS 0.003f
+/// 2-layer L-best adaptive window: an RE whose target-layer post-MMSE SINR, det / (lambda_eff (P1 + lambda_eff)) as
+/// in the seed, is below this (linear) searches the full target grid instead of the 3x3 window. On ill-conditioned
+/// 2x2 channels (2 Rx) the seed is too unreliable for the window and the bits it does not span fall back to the seed
+/// LLR. TDL-A, 2 Rx, 15 LDPC iterations: full-ML throughput (64QAM MCS 20/27, 256QAM MCS 20) with ~5% (64QAM) /
+/// ~10% (256QAM) of the REs searched in full, ~0% with 4 Rx; 5x5 to 9x9 windows recover little.
+#define NR_LBEST_WIDE_SINR64 10.0f
+#define NR_LBEST_WIDE_SINR256 20.0f
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define NR_LLR_HD __host__ __device__ // shared with the GPU detectors (nr_detector_gpu.cu)
+#else
+#define NR_LLR_HD
+#endif
+/// NR_LBEST_WIDE_SINR* test for one RE (P = ||h||^2 in the rho units); nb = bits per axis (3: 64QAM, 4: 256QAM)
+NR_LLR_HD static inline int nr_lbest_wide_re(float P0, float P1, float rr, float ri, float lambda, int nb)
+{
+  const float lame = lambda + 0.5f * NR_2LAYER_CSI_EPS * (P0 + P1), P1s = P1 + lame;
+  const float det = P0 * P1s - (rr * rr + ri * ri);
+  return det < (nb == 4 ? NR_LBEST_WIDE_SINR256 : NR_LBEST_WIDE_SINR64) * (lame * P1s);
+}
 
 /// log2_approx(avgs) at the input level the 2-layer offsets were tuned at (nr_ulsim default level)
 #define NR_2LAYER_LOG2_AVGS_NOMINAL 18
@@ -77,7 +107,7 @@ void nr_qam256_llr_2layer(c16_t *stream0_in,
 
 // L-best (reduced-search) reference kernel for 2-layer 64QAM (one target layer).
 // Floating-point scalar reference; L==64 reproduces the full max-log search.
-// seed_lambda: 0.0f = ZF seed, = noise_var for MMSE-regularised seed.
+// seed_lambda: 0.0f = ZF seed, = noise variance (Pp units) for the unbiased MMSE seed.
 void nr_qam64_llr_2layer_lbest(c16_t *stream0_in,
                                c16_t *stream1_in,
                                c16_t *ch_mag,
@@ -122,7 +152,7 @@ void nr_qam_llr_3layer_ml(c16_t *zt,
                           int Qm);
 
 // Float reference L-best kernel for 2-layer 16QAM (building block for >2-layer hybrid).
-// L==16 == full ML. seed_lambda: 0=ZF.
+// L==16 == full ML. seed_lambda: 0 = ZF, else unbiased MMSE.
 void nr_qam16_llr_2layer_lbest(c16_t *stream0_in,
                                c16_t *stream1_in,
                                c16_t *ch_mag,
@@ -134,7 +164,7 @@ void nr_qam16_llr_2layer_lbest(c16_t *stream0_in,
                                float seed_lambda);
 
 // Float reference L-best kernel for 2-layer 256QAM. L==256 == full ML search
-// (analysis vehicle; no SIMD 256QAM full-search kernel exists). seed_lambda: 0=ZF.
+// (analysis vehicle; no SIMD 256QAM full-search kernel exists). seed_lambda: 0 = ZF, else unbiased MMSE.
 void nr_qam256_llr_2layer_lbest(c16_t *stream0_in,
                                 c16_t *stream1_in,
                                 c16_t *ch_mag,
@@ -145,7 +175,7 @@ void nr_qam256_llr_2layer_lbest(c16_t *stream0_in,
                                 int L,
                                 float seed_lambda);
 
-// Fixed-point (Q15-input) L-best 2-layer 256QAM kernel (ZF seed). Integer twin of
+// Fixed-point (Q15-input) L-best 2-layer 256QAM kernel (unbiased MMSE seed, lambda = 0: ZF). Integer twin of
 // nr_qam256_llr_2layer_lbest; scale 16*sqrt(170), PAM-16 levels, 8 bits/RE.
 // pattern: 0=5x5/25cand, 1=3x3/9cand, 2=5-plus/5cand, other=full256.
 // Scalar reference for the SIMD kernel (and its short-symbol tail).
@@ -156,9 +186,10 @@ void nr_qam256_llr_2layer_lbest_q15(c16_t *stream0_in,
                                     int16_t *stream0_out,
                                     c16_t *rho01,
                                     uint32_t length,
-                                    int pattern);
+                                    int pattern,
+                                    float lambda);
 
-// Fixed-point (Q15-input) L-best 2-layer 64QAM kernel (ZF seed). Integer twin of
+// Fixed-point (Q15-input) L-best 2-layer 64QAM kernel (unbiased MMSE seed, lambda = 0: ZF). Integer twin of
 // nr_qam64_llr_2layer_lbest; the SIMD-portable form of the reduced search.
 void nr_qam64_llr_2layer_lbest_q15(c16_t *stream0_in,
                                    c16_t *stream1_in,
@@ -167,9 +198,10 @@ void nr_qam64_llr_2layer_lbest_q15(c16_t *stream0_in,
                                    int16_t *stream0_out,
                                    c16_t *rho01,
                                    uint32_t length,
-                                   int L);
+                                   int L,
+                                   float lambda);
 
-// int16/16-lane AVX2 L-best 2-layer 64QAM kernel (the optimized form).
+// int16/16-lane AVX2 L-best 2-layer 64QAM kernel (the optimized form). lambda: see nr_compute_ML_llr.
 // pattern: 0 = 3x3 (9 cand, full BLER), 1 = 6-cand (plus + toward-seed diagonal), 2 = 5-plus.
 void nr_qam64_llr_2layer_lbest_q15_simd16(c16_t *stream0_in,
                                           c16_t *stream1_in,
@@ -178,7 +210,8 @@ void nr_qam64_llr_2layer_lbest_q15_simd16(c16_t *stream0_in,
                                           int16_t *stream0_out,
                                           c16_t *rho01,
                                           uint32_t length,
-                                          int pattern);
+                                          int pattern,
+                                          float lambda);
 
 // int16/16-lane AVX2 L-best 2-layer 256QAM kernel (PAM-16, 8 bits/RE).
 // pattern: 0 = 5x5 (25 cand), 1 = 3x3 (9 cand, the lbest receiver), 2 = 5-plus (5 cand),
@@ -190,7 +223,30 @@ void nr_qam256_llr_2layer_lbest_q15_simd16(c16_t *stream0_in,
                                            int16_t *stream0_out,
                                            c16_t *rho01,
                                            uint32_t length,
-                                           int pattern);
+                                           int pattern,
+                                           float lambda);
+
+// fp32-metric variants of the 64QAM and 256QAM L-best kernels (pattern 1 = 3x3, 3 = full grid): same seed,
+// candidates and fallback, metric and max-log in fp32 (tracks the float references; the int16 metrics' coarse
+// scale flips small-|LLR| bits).
+void nr_qam64_llr_2layer_lbest_f32_simd16(c16_t *stream0_in,
+                                          c16_t *stream1_in,
+                                          c16_t *ch_mag,
+                                          c16_t *ch_mag_i,
+                                          int16_t *stream0_out,
+                                          c16_t *rho01,
+                                          uint32_t length,
+                                          int pattern,
+                                          float lambda);
+void nr_qam256_llr_2layer_lbest_f32_simd16(c16_t *stream0_in,
+                                           c16_t *stream1_in,
+                                           c16_t *ch_mag,
+                                           c16_t *ch_mag_i,
+                                           int16_t *stream0_out,
+                                           c16_t *rho01,
+                                           uint32_t length,
+                                           int pattern,
+                                           float lambda);
 
 void nr_compute_ML_llr(c16_t *rxdataF_comp0,
                        c16_t *rxdataF_comp1,
@@ -202,53 +258,32 @@ void nr_compute_ML_llr(c16_t *rxdataF_comp0,
                        c16_t *rho1,
                        uint32_t nb_re,
                        uint8_t mod_order,
-                       int lbest); // 64/256QAM: 1 = reduced-search L-best, 0 = full max-log ML
+                       int lbest, // 64/256QAM: 0 = full max-log ML, 1 = reduced-search L-best, 2 = L-best with the
+                                  // fp32 256QAM metric (high resolution; = 1 for 64QAM)
+                       float lambda); // L-best seed regularization: noise variance >> log2_maxh (0: ZF seed)
 
-#ifndef __cplusplus
-// Fused 2-layer linear MMSE + scalar LLR (L=1): Gram-fed per-RE equalization (file-local
-// nr_mmse_2layers, this is its only entry point) + per-layer nr_compute_llr. UE: symbol=0 + pre-offset rxdataF_comp; gNB: symbol
-// offset applied internally.
-uint8_t nr_compute_MMSE_llr(c16_t **rxdataF_comp,
-                            uint32_t buffer_length,
-                            uint32_t pdsch_buf_size_max,
-                            int nb_rx_ant,
-                            int nb_layers,
-                            c16_t ch_mag[nb_layers][pdsch_buf_size_max],
-                            c16_t ch_magb[nb_layers][pdsch_buf_size_max],
-                            c16_t ch_magc[nb_layers][pdsch_buf_size_max],
-                            c16_t ch_estimates_ext[][nb_rx_ant][buffer_length],
-                            unsigned short nb_rb,
-                            unsigned char mod_order,
-                            int shift,
-                            unsigned char symbol,
-                            int length,
-                            uint32_t noise_var,
-                            c16_t *rho00,
-                            c16_t *rho01,
-                            c16_t *rho10,
-                            c16_t *rho11,
-                            int16_t **llr);
-#else
-uint8_t nr_compute_MMSE_llr(c16_t **rxdataF_comp,
-                            uint32_t buffer_length,
-                            uint32_t pdsch_buf_size_max,
-                            int nb_rx_ant,
-                            int nb_layers,
-                            c16_t **ch_mag,
-                            c16_t **ch_magb,
-                            c16_t **ch_magc,
-                            c16_t ***ch_estimates_ext,
-                            unsigned short nb_rb,
-                            unsigned char mod_order,
-                            int shift,
-                            unsigned char symbol,
-                            int length,
-                            uint32_t noise_var,
-                            c16_t *rho00,
-                            c16_t *rho01,
-                            c16_t *rho10,
-                            c16_t *rho11,
-                            int16_t **llr);
-#endif
+/// 2-layer linear MMSE receiver (L = 1 member of the L-best family): per-layer LLRs from the MRC outputs, the
+/// 2x2 Gram (rho_ab = h_a^H h_b, real part of the diagonal used) and lambda = nr_2layer_seed_lambda().
+void nr_compute_MMSE_llr(c16_t *comp0,
+                         c16_t *comp1,
+                         c16_t *rho00,
+                         c16_t *rho01,
+                         c16_t *rho10,
+                         c16_t *rho11,
+                         int16_t *llr_layer0,
+                         int16_t *llr_layer1,
+                         uint32_t nb_re,
+                         uint8_t mod_order,
+                         float lambda);
+/// scalar float reference of the 2-layer MMSE LLR for one target layer (z0 / g00 target, z1 / g11 other)
+void nr_llr_2layer_mmse_ref(const c16_t *z0,
+                            const c16_t *z1,
+                            const c16_t *g00,
+                            const c16_t *g11,
+                            const c16_t *rho01,
+                            int16_t *out,
+                            uint32_t length,
+                            int mod_order,
+                            float lambda);
 
 #endif /* __NR_COMPUTE_LLR__H__ */

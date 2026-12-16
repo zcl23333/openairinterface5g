@@ -22,6 +22,7 @@
 extern "C" {
 #include "openair1/PHY/TOOLS/tools_defs.h"
 #include "common/utils/LOG/log.h" // logInit
+#include "openair1/PHY/nr_phy_common/inc/nr_compute_llr.h" // nr_lbest_wide_re
 
 // Float reference L-best (float internally, int16 out). L = candidate count
 // (L>=full reproduces the exact max-log ML search); seed_lambda unused here.
@@ -29,19 +30,35 @@ void nr_qam64_llr_2layer_lbest(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c1
 void nr_qam256_llr_2layer_lbest(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
 
 // Width-specific fixed-point SIMD kernels (last arg = candidate pattern).
-void nr_qam64_llr_2layer_lbest_q15_simd_w128(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int);
-void nr_qam64_llr_2layer_lbest_q15_simd_w256(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int);
-void nr_qam256_llr_2layer_lbest_q15_simd_w128(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int);
-void nr_qam256_llr_2layer_lbest_q15_simd_w256(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int);
+void nr_qam64_llr_2layer_lbest_q15_simd_w128(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam64_llr_2layer_lbest_q15_simd_w256(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam256_llr_2layer_lbest_q15_simd_w128(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam256_llr_2layer_lbest_q15_simd_w256(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam256_llr_2layer_lbest_f32_simd_w128(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam64_llr_2layer_lbest_f32_simd_w128(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam256_llr_2layer_lbest_f32_simd_w256(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam64_llr_2layer_lbest_f32_simd_w256(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_llr_2layer_mmse_simd_w128(const c16_t *, const c16_t *, const c16_t *, const c16_t *, const c16_t *, int16_t *, uint32_t, int, float);
+void nr_llr_2layer_mmse_simd_w256(const c16_t *, const c16_t *, const c16_t *, const c16_t *, const c16_t *, int16_t *, uint32_t, int, float);
+void nr_llr_2layer_mmse_ref(const c16_t *, const c16_t *, const c16_t *, const c16_t *, const c16_t *, int16_t *, uint32_t, int, float);
+void nr_channel_compensation(uint32_t, uint32_t, int, int, c16_t *, c16_t *, c16_t *, c16_t *, c16_t *, c16_t **, c16_t *, c16_t, int, uint32_t, uint32_t);
+bool nr_inner_rx(uint32_t, uint32_t, int, int, int, c16_t *, c16_t *, c16_t, c16_t **, c16_t **, c16_t **, c16_t **, c16_t *, c16_t *, int, bool, bool, int, float, int16_t **, const int16_t *, int16_t *);
+#if defined(NR_LBEST_F16)
+#include "openair1/PHY/nr_phy_common/src/nr_lbest_f16.h"
+#endif
 #if defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512F__)
-void nr_qam64_llr_2layer_lbest_q15_simd_w512(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int);
-void nr_qam256_llr_2layer_lbest_q15_simd_w512(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int);
+void nr_qam64_llr_2layer_lbest_q15_simd_w512(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam256_llr_2layer_lbest_q15_simd_w512(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam256_llr_2layer_lbest_f32_simd_w512(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_qam64_llr_2layer_lbest_f32_simd_w512(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+void nr_llr_2layer_mmse_simd_w512(const c16_t *, const c16_t *, const c16_t *, const c16_t *, const c16_t *, int16_t *, uint32_t, int, float);
 #define NRLB_TEST_HAVE_W512 1
 #endif
 }
 
 #include "openair1/PHY/TOOLS/phy_test_tools.hpp"
 #include <random>
+#include <cmath>
 
 namespace {
 
@@ -144,7 +161,7 @@ void width_equiv_64qam(uint32_t nb_re, int pattern)
                                           o128.data(),
                                           in.rho.data(),
                                           nb_re,
-                                          pattern);
+                                          pattern, 0);
   nr_qam64_llr_2layer_lbest_q15_simd_w256(in.s0.data(),
                                           in.s1.data(),
                                           in.mag.data(),
@@ -152,7 +169,7 @@ void width_equiv_64qam(uint32_t nb_re, int pattern)
                                           o256.data(),
                                           in.rho.data(),
                                           nb_re,
-                                          pattern);
+                                          pattern, 0);
   EXPECT_EQ(0, memcmp(o128.data(), o256.data(), nll * sizeof(int16_t)))
       << "w128 != w256 (64QAM, nb_re=" << nb_re << ", pat=" << pattern << ")";
 #ifdef NRLB_TEST_HAVE_W512
@@ -164,7 +181,7 @@ void width_equiv_64qam(uint32_t nb_re, int pattern)
                                           o512.data(),
                                           in.rho.data(),
                                           nb_re,
-                                          pattern);
+                                          pattern, 0);
   EXPECT_EQ(0, memcmp(o128.data(), o512.data(), nll * sizeof(int16_t)))
       << "w128 != w512 (64QAM, nb_re=" << nb_re << ", pat=" << pattern << ")";
 #endif
@@ -182,7 +199,7 @@ void width_equiv_256qam(uint32_t nb_re, int pattern)
                                            o128.data(),
                                            in.rho.data(),
                                            nb_re,
-                                           pattern);
+                                           pattern, 0);
   nr_qam256_llr_2layer_lbest_q15_simd_w256(in.s0.data(),
                                            in.s1.data(),
                                            in.mag.data(),
@@ -190,7 +207,7 @@ void width_equiv_256qam(uint32_t nb_re, int pattern)
                                            o256.data(),
                                            in.rho.data(),
                                            nb_re,
-                                           pattern);
+                                           pattern, 0);
   EXPECT_EQ(0, memcmp(o128.data(), o256.data(), nll * sizeof(int16_t)))
       << "w128 != w256 (256QAM, nb_re=" << nb_re << ", pat=" << pattern << ")";
 #ifdef NRLB_TEST_HAVE_W512
@@ -202,11 +219,37 @@ void width_equiv_256qam(uint32_t nb_re, int pattern)
                                            o512.data(),
                                            in.rho.data(),
                                            nb_re,
-                                           pattern);
+                                           pattern, 0);
   EXPECT_EQ(0, memcmp(o128.data(), o512.data(), nll * sizeof(int16_t)))
       << "w128 != w512 (256QAM, nb_re=" << nb_re << ", pat=" << pattern << ")";
 #endif
 }
+
+typedef void (*kern2l_t)(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+
+// Width equivalence for one kernel family (w128 / w256 / w512 instantiations), any lambda.
+void width_equiv(kern2l_t k128, kern2l_t k256, kern2l_t k512, int qm, uint32_t nb_re, int pattern, float lambda, const char *what)
+{
+  auto in = gen_inputs(nb_re, 0x5EEDu + nb_re * 7 + pattern * 3 + lambda);
+  const size_t nll = (size_t)nb_re * qm;
+  AlignedVector512<int16_t> o128(nll + 64, 0), o256(nll + 64, 0);
+  k128(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), o128.data(), in.rho.data(), nb_re, pattern, lambda);
+  k256(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), o256.data(), in.rho.data(), nb_re, pattern, lambda);
+  EXPECT_EQ(0, memcmp(o128.data(), o256.data(), nll * sizeof(int16_t)))
+      << what << ": w128 != w256 (nb_re=" << nb_re << ", pat=" << pattern << ", lambda=" << lambda << ")";
+  if (k512) {
+    AlignedVector512<int16_t> o512(nll + 64, 0);
+    k512(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), o512.data(), in.rho.data(), nb_re, pattern, lambda);
+    EXPECT_EQ(0, memcmp(o128.data(), o512.data(), nll * sizeof(int16_t)))
+        << what << ": w128 != w512 (nb_re=" << nb_re << ", pat=" << pattern << ", lambda=" << lambda << ")";
+  }
+}
+
+#ifdef NRLB_TEST_HAVE_W512
+#define NRLB_K512(f) f##_w512
+#else
+#define NRLB_K512(f) nullptr
+#endif
 
 // RE counts that are multiples of 32 -> every width runs pure-SIMD (no scalar
 // remainder), so the outputs must be bit-identical.
@@ -265,8 +308,8 @@ TEST(test_llr_2layer, overlapped_tail_matches_aligned)
                                           a.data(),
                                           in.rho.data(),
                                           na,
-                                          0);
-  nr_qam64_llr_2layer_lbest_q15_simd_w256(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), b.data(), in.rho.data(), n, 0);
+                                          0, 0);
+  nr_qam64_llr_2layer_lbest_q15_simd_w256(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), b.data(), in.rho.data(), n, 0, 0);
   EXPECT_EQ(0, memcmp(a.data(), b.data(), (size_t)n * 6 * sizeof(int16_t))) << "64QAM overlapped tail";
   nr_qam256_llr_2layer_lbest_q15_simd_w256(in.s0.data(),
                                            in.s1.data(),
@@ -275,7 +318,7 @@ TEST(test_llr_2layer, overlapped_tail_matches_aligned)
                                            a.data(),
                                            in.rho.data(),
                                            na,
-                                           1);
+                                           1, 0);
   nr_qam256_llr_2layer_lbest_q15_simd_w256(in.s0.data(),
                                            in.s1.data(),
                                            in.mag.data(),
@@ -283,8 +326,34 @@ TEST(test_llr_2layer, overlapped_tail_matches_aligned)
                                            b.data(),
                                            in.rho.data(),
                                            n,
-                                           1);
+                                           1, 0);
   EXPECT_EQ(0, memcmp(a.data(), b.data(), (size_t)n * 8 * sizeof(int16_t))) << "256QAM overlapped tail";
+}
+
+// Non-zero seed regularization (MMSE seed) and the fp32-metric 64/256QAM kernels must be width-exact too.
+TEST(test_llr_2layer, width_equiv_mmse_seed_and_f32)
+{
+  for (auto n : {32u, 96u, 1272u, 3276u})
+    for (float lambda : {0, 37, 900}) {
+      width_equiv(nr_qam64_llr_2layer_lbest_q15_simd_w128,
+                  nr_qam64_llr_2layer_lbest_q15_simd_w256,
+                  NRLB_K512(nr_qam64_llr_2layer_lbest_q15_simd),
+                  6, n, 0, lambda, "64QAM int16");
+      width_equiv(nr_qam256_llr_2layer_lbest_q15_simd_w128,
+                  nr_qam256_llr_2layer_lbest_q15_simd_w256,
+                  NRLB_K512(nr_qam256_llr_2layer_lbest_q15_simd),
+                  8, n, 1, lambda, "256QAM int16");
+      for (int p : {1, 3})
+        width_equiv(nr_qam64_llr_2layer_lbest_f32_simd_w128,
+                    nr_qam64_llr_2layer_lbest_f32_simd_w256,
+                    NRLB_K512(nr_qam64_llr_2layer_lbest_f32_simd),
+                    6, n, p, lambda, "64QAM fp32");
+      for (int p : {1, 3})
+        width_equiv(nr_qam256_llr_2layer_lbest_f32_simd_w128,
+                    nr_qam256_llr_2layer_lbest_f32_simd_w256,
+                    NRLB_K512(nr_qam256_llr_2layer_lbest_f32_simd),
+                    8, n, p, lambda, "256QAM fp32");
+    }
 }
 
 // ---- (B) fidelity vs the float reference model ----------------------------
@@ -301,7 +370,7 @@ TEST(test_llr_2layer, fidelity_vs_float_64qam)
                                           dut.data(),
                                           in.rho.data(),
                                           nb_re,
-                                          0);
+                                          0, 0);
   nr_qam64_llr_2layer_lbest(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), ref.data(), in.rho.data(), nb_re, 64, 0.0f);
   Fit f = fit_stats(dut.data(), ref.data(), (size_t)nb_re * 6);
   fprintf(stderr,
@@ -326,7 +395,7 @@ TEST(test_llr_2layer, fidelity_vs_float_256qam)
                                            dut.data(),
                                            in.rho.data(),
                                            nb_re,
-                                           1);
+                                           1, 0);
   nr_qam256_llr_2layer_lbest(in.s0.data(),
                              in.s1.data(),
                              in.mag.data(),
@@ -347,9 +416,398 @@ TEST(test_llr_2layer, fidelity_vs_float_256qam)
   EXPECT_LT(f.residFrac, 0.40) << "post-scale residual too large vs float model";
 }
 
+// The fp32-metric 64QAM kernel follows the float reference term by term (full grid vs L = 64).
+TEST(test_llr_2layer, fidelity_vs_float_64qam_f32)
+{
+  const uint32_t nb_re = 3200;
+  for (float lambda : {0.0f, 200.0f}) {
+    auto in = gen_inputs(nb_re, 0x64F3u + (unsigned)lambda);
+    AlignedVector512<int16_t> dut((size_t)nb_re * 6 + 64, 0), ref((size_t)nb_re * 6 + 64, 0);
+    nr_qam64_llr_2layer_lbest_f32_simd_w256(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), dut.data(), in.rho.data(), nb_re, 3, lambda);
+    nr_qam64_llr_2layer_lbest(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), ref.data(), in.rho.data(), nb_re, 64, lambda);
+    long maxd = 0;
+    for (size_t k = 0; k < (size_t)nb_re * 6; k++)
+      maxd = std::max(maxd, labs((long)dut[k] - ref[k]));
+    Fit f = fit_stats(dut.data(), ref.data(), (size_t)nb_re * 6);
+    fprintf(stderr, "[  FIT  ] 64QAM fp32 full, lambda=%.0f: signDisagree=%.4f%% max|diff|=%ld\n", lambda, f.signDisagree_pct, maxd);
+    EXPECT_LT(f.signDisagree_pct, 0.01) << "fp32 64QAM kernel diverges from the float reference";
+    EXPECT_LE(maxd, 1) << "fp32 64QAM kernel diverges from the float reference by more than rounding";
+  }
+}
+
+// The fp32-metric 256QAM kernel follows the float reference term by term: on unconstrained inputs (bits
+// on decision boundaries included) the full search must agree with the full float search to rounding.
+TEST(test_llr_2layer, fidelity_vs_float_256qam_f32)
+{
+  const uint32_t nb_re = 3200;
+  for (float lambda : {0, 200}) {
+    auto in = gen_inputs(nb_re, 0xF32u + lambda);
+    AlignedVector512<int16_t> dut((size_t)nb_re * 8 + 64, 0), ref((size_t)nb_re * 8 + 64, 0);
+    nr_qam256_llr_2layer_lbest_f32_simd_w256(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), dut.data(), in.rho.data(), nb_re, 3, lambda);
+    nr_qam256_llr_2layer_lbest(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), ref.data(), in.rho.data(), nb_re, 256, (float)lambda);
+    long maxd = 0;
+    for (size_t k = 0; k < (size_t)nb_re * 8; k++)
+      maxd = std::max(maxd, labs((long)dut[k] - ref[k]));
+    Fit f = fit_stats(dut.data(), ref.data(), (size_t)nb_re * 8);
+    fprintf(stderr, "[  FIT  ] 256QAM fp32 full, lambda=%.0f: signDisagree=%.4f%% max|diff|=%ld\n", lambda, f.signDisagree_pct, maxd);
+    EXPECT_LT(f.signDisagree_pct, 0.01) << "fp32 kernel diverges from the float reference";
+    EXPECT_LE(maxd, 1) << "fp32 kernel diverges from the float reference by more than rounding";
+  }
+}
+
+// A physically consistent 2x2 Gram (|rho|^2 <= 0.64 P0 P1) for the 2-layer MMSE: mag / magi carry the diagonal
+// (real part), z0 / z1 the matched-filter outputs of random constellation-scale symbols.
+Inputs2L gen_gram_inputs(uint32_t nb_re, unsigned seed)
+{
+  std::mt19937 rng(seed);
+  std::uniform_real_distribution<double> pw(2000, 16000), u(-1, 1), z(-6000, 6000);
+  const uint32_t N = nb_re + 64;
+  Inputs2L in;
+  in.s0.resize(N);
+  in.s1.resize(N);
+  in.mag.resize(N);
+  in.magi.resize(N);
+  in.rho.resize(N);
+  for (uint32_t i = 0; i < N; i++) {
+    const double p0 = pw(rng), p1 = pw(rng), r = 0.8 * sqrt(p0 * p1);
+    in.mag[i] = {(int16_t)p0, 0};
+    in.magi[i] = {(int16_t)p1, 0};
+    in.rho[i] = {(int16_t)(r * u(rng) * 0.7), (int16_t)(r * u(rng) * 0.7)};
+    in.s0[i] = {(int16_t)z(rng), (int16_t)z(rng)};
+    in.s1[i] = {(int16_t)z(rng), (int16_t)z(rng)};
+  }
+  return in;
+}
+
+// 2-layer MMSE (L = 1): all widths bit-identical (any input), and within rounding of the scalar float reference
+// on physical Gram matrices, for every modulation, block-multiple and ragged lengths, with and without the noise
+// term.
+TEST(test_llr_2layer, mmse_widths_and_reference)
+{
+  for (int qm : {2, 4, 6, 8})
+    for (uint32_t n : {33u, 96u, 1272u, 3276u})
+      for (float lambda : {0, 300}) {
+        auto in = gen_gram_inputs(n, 0xA11u + qm * 7 + n + lambda);
+        const size_t nll = (size_t)n * qm;
+        AlignedVector512<int16_t> o128(nll + 64, 0), o256(nll + 64, 0), ref(nll + 64, 0);
+        nr_llr_2layer_mmse_simd_w128(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), in.rho.data(), o128.data(), n, qm, lambda);
+        nr_llr_2layer_mmse_simd_w256(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), in.rho.data(), o256.data(), n, qm, lambda);
+        nr_llr_2layer_mmse_ref(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), in.rho.data(), ref.data(), n, qm, lambda);
+        EXPECT_EQ(0, memcmp(o128.data(), o256.data(), nll * sizeof(int16_t))) << "MMSE w128 != w256, Qm=" << qm << " n=" << n;
+#ifdef NRLB_TEST_HAVE_W512
+        AlignedVector512<int16_t> o512(nll + 64, 0);
+        nr_llr_2layer_mmse_simd_w512(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), in.rho.data(), o512.data(), n, qm, lambda);
+        EXPECT_EQ(0, memcmp(o128.data(), o512.data(), nll * sizeof(int16_t))) << "MMSE w128 != w512, Qm=" << qm << " n=" << n;
+#endif
+        long maxd = 0;
+        for (size_t k = 0; k < nll; k++)
+          maxd = std::max(maxd, labs((long)o256[k] - ref[k]));
+        EXPECT_LE(maxd, 1) << "MMSE SIMD vs reference, Qm=" << qm << " n=" << n << " lambda=" << lambda;
+        EXPECT_EQ(0, o256[nll]) << "MMSE store past the end, Qm=" << qm << " n=" << n;
+      }
+}
+
+// 2-layer L-best adaptive window (fp32 kernels, pattern 1): an RE below NR_LBEST_WIDE_SINR* (nr_lbest_wide_re) gets
+// exactly the full-grid LLRs (pattern 3), every other RE exactly the 3x3-window LLRs, per RE whatever its neighbours.
+TEST(test_llr_2layer, lbest_adaptive_window)
+{
+  typedef void (*kern_t)(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+  const struct {
+    int nb;
+    kern_t k[3];
+  } cfg[] = {{3, {nr_qam64_llr_2layer_lbest_f32_simd_w128, nr_qam64_llr_2layer_lbest_f32_simd_w256, NRLB_K512(nr_qam64_llr_2layer_lbest_f32_simd)}},
+             {4, {nr_qam256_llr_2layer_lbest_f32_simd_w128, nr_qam256_llr_2layer_lbest_f32_simd_w256, NRLB_K512(nr_qam256_llr_2layer_lbest_f32_simd)}}};
+  const uint32_t n = 1272;
+  for (const auto &c : cfg)
+    for (float lambda : {0.0f, 300.0f}) {
+      const int qm = 2 * c.nb;
+      const float psc = c.nb == 3 ? 6.48074069840786f / 4 : 13.038404810405298f / 8; // cm -> ||h||^2
+      // ~30% of the REs nearly singular (|rho|^2 ~ 0.99 P0 P1), the others well conditioned (|rho|^2 ~ 0.1 P0 P1)
+      std::mt19937 rng(0xADA9u + c.nb + (unsigned)lambda);
+      std::uniform_real_distribution<double> pw(2000, 16000), ph(0, 2 * M_PI), u(0, 1), z(-12000, 12000);
+      Inputs2L in;
+      for (auto *v : {&in.s0, &in.s1, &in.mag, &in.magi, &in.rho})
+        v->resize(n + 64);
+      for (uint32_t i = 0; i < n + 64; i++) {
+        const double p0 = pw(rng), p1 = pw(rng), a = (u(rng) < 0.3 ? 0.995 : 0.3) * sqrt(p0 * p1) * psc, t = ph(rng);
+        in.mag[i] = {(int16_t)p0, (int16_t)p0};
+        in.magi[i] = {(int16_t)p1, (int16_t)p1};
+        in.rho[i] = {(int16_t)(a * cos(t)), (int16_t)(a * sin(t))};
+        in.s0[i] = {(int16_t)z(rng), (int16_t)z(rng)};
+        in.s1[i] = {(int16_t)z(rng), (int16_t)z(rng)};
+      }
+      auto wide = [&](const Inputs2L &x, uint32_t i) {
+        return nr_lbest_wide_re(x.mag[i].r * psc, x.magi[i].r * psc, x.rho[i].r, x.rho[i].i, lambda, c.nb);
+      };
+      // the same REs with every wide one replaced by a well-conditioned RE: the pure 3x3-window result
+      uint32_t good = 0;
+      while (wide(in, good))
+        good++;
+      Inputs2L nw = in;
+      uint32_t nwide = 0;
+      for (uint32_t i = 0; i < n; i++)
+        if (wide(in, i)) {
+          nwide++;
+          nw.s0[i] = in.s0[good];
+          nw.s1[i] = in.s1[good];
+          nw.mag[i] = in.mag[good];
+          nw.magi[i] = in.magi[good];
+          nw.rho[i] = in.rho[good];
+        }
+      ASSERT_GT(nwide, n / 10) << "test inputs: too few wide REs";
+      ASSERT_LT(nwide, n / 2) << "test inputs: too many wide REs";
+      for (int w = 0; w < 3; w++) {
+        if (!c.k[w])
+          continue;
+        AlignedVector512<int16_t> ad((size_t)n * qm + 64, 0), fu((size_t)n * qm + 64, 0), win((size_t)n * qm + 64, 0);
+        c.k[w](in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), ad.data(), in.rho.data(), n, 1, lambda);
+        c.k[w](in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), fu.data(), in.rho.data(), n, 3, lambda);
+        c.k[w](nw.s0.data(), nw.s1.data(), nw.mag.data(), nw.magi.data(), win.data(), nw.rho.data(), n, 1, lambda);
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < n; i++)
+          bad += memcmp(&ad[i * qm], wide(in, i) ? &fu[i * qm] : &win[i * qm], qm * sizeof(int16_t)) != 0;
+        EXPECT_EQ(0u, bad) << "adaptive window, Qm=" << qm << " width " << (128 << w) << " lambda=" << lambda;
+      }
+    }
+}
+
+// End to end from the transmitted QPSK symbols on noiseless flat 2x2 i.i.d. Rayleigh channels: production channel
+// compensation (MRC + Gram) at the gNB's 2-layer input level (nr_2layer_log2_maxh of the strongest antenna / layer
+// energy), then the MMSE and ML receivers; every LLR sign must match its transmitted bit (positive LLR: positive axis).
+// Near-singular draws are skipped: there the MMSE is legitimately wrong. A layer far weaker than the one that sets the
+// input level is quantized to a few LSBs, so LLRs within +-2 of zero count as erasures, not errors.
+TEST(test_llr_2layer, flat_2x2_qpsk_signs)
+{
+  const uint32_t n = 256;
+  const int nb_rx = 2;
+  std::mt19937 rng(0xF1A7u);
+  std::normal_distribution<double> g(0, 1500);
+  std::uniform_int_distribution<int> bit(0, 1);
+  AlignedVector512<c16_t> rxF(nb_rx * n), chF(2 * nb_rx * n), mag(2 * n), magb(2 * n), magc(2 * n), comp(2 * n), rho(4 * n);
+  AlignedVector512<int16_t> llr0(n * 2 + 64), llr1(n * 2 + 64);
+  std::vector<c16_t> x[2] = {std::vector<c16_t>(n), std::vector<c16_t>(n)};
+  uint32_t err_mmse = 0, err_ml = 0, zero_mmse = 0, zero_ml = 0, ntrials = 0;
+  for (int trial = 0; trial < 200; trial++) {
+    double h[2][2][2]; // [rx][layer][re/im]
+    for (auto &r : h)
+      for (auto &l : r)
+        for (auto &c : l)
+          c = g(rng);
+    double p[2] = {0, 0}, cr = 0, ci = 0;
+    int avgs = 0;
+    for (int a = 0; a < nb_rx; a++) {
+      for (int l = 0; l < 2; l++) {
+        const double e = h[a][l][0] * h[a][l][0] + h[a][l][1] * h[a][l][1];
+        p[l] += e;
+        avgs = std::max(avgs, (int)e);
+      }
+      cr += h[a][0][0] * h[a][1][0] + h[a][0][1] * h[a][1][1];
+      ci += h[a][0][0] * h[a][1][1] - h[a][0][1] * h[a][1][0];
+    }
+    if ((cr * cr + ci * ci) / (p[0] * p[1]) > 0.9)
+      continue;
+    ntrials++;
+    const int shift = nr_2layer_log2_maxh(avgs) + nr_ml_llr_maxh_off(2, 0);
+    for (uint32_t i = 0; i < n; i++)
+      for (int l = 0; l < 2; l++)
+        x[l][i] = {(int16_t)(bit(rng) ? -1 : 1), (int16_t)(bit(rng) ? -1 : 1)};
+    for (int a = 0; a < nb_rx; a++)
+      for (uint32_t i = 0; i < n; i++) {
+        double yr = 0, yi = 0;
+        for (int l = 0; l < 2; l++) {
+          chF[(l * nb_rx + a) * n + i] = {(int16_t)lrint(h[a][l][0]), (int16_t)lrint(h[a][l][1])};
+          yr += M_SQRT1_2 * (h[a][l][0] * x[l][i].r - h[a][l][1] * x[l][i].i);
+          yi += M_SQRT1_2 * (h[a][l][0] * x[l][i].i + h[a][l][1] * x[l][i].r);
+        }
+        rxF[a * n + i] = {(int16_t)lrint(yr), (int16_t)lrint(yi)};
+      }
+    c16_t *rxComp[2] = {comp.data(), comp.data() + n};
+    nr_channel_compensation(n, n, nb_rx, 2, rxF.data(), chF.data(), mag.data(), magb.data(), magc.data(), rxComp, rho.data(),
+                            (c16_t){32767, 0}, 2, 0, shift);
+    c16_t *r00 = rho.data(), *r01 = rho.data() + n, *r10 = rho.data() + 2 * n, *r11 = rho.data() + 3 * n;
+    const float lambda = nr_2layer_seed_lambda(100, shift);
+    // |LLR| <= 2: erasure (quantization level), not an error
+    auto count = [&](uint32_t &err, uint32_t &zero) {
+      for (uint32_t i = 0; i < n; i++)
+        for (int l = 0; l < 2; l++) {
+          const int16_t *o = (l ? llr1.data() : llr0.data()) + 2 * i;
+          const int16_t tx[2] = {x[l][i].r, x[l][i].i};
+          for (int k = 0; k < 2; k++) {
+            zero += abs(o[k]) <= 2;
+            err += abs(o[k]) > 2 && (o[k] > 0) != (tx[k] > 0);
+          }
+        }
+    };
+    nr_compute_MMSE_llr(rxComp[0], rxComp[1], r00, r01, r10, r11, llr0.data(), llr1.data(), n, 2, lambda);
+    count(err_mmse, zero_mmse);
+    nr_compute_ML_llr(rxComp[0], rxComp[1], mag.data(), mag.data() + n, llr0.data(), llr1.data(), r01, r10, n, 2, 0, lambda);
+    count(err_ml, zero_ml);
+  }
+  ASSERT_GT(ntrials, 150u);
+  fprintf(stderr, "[  FLAT ] %u channels: erasures ML %u MMSE %u of %u LLRs\n", ntrials, zero_ml, zero_mmse, ntrials * n * 4);
+  EXPECT_EQ(0u, err_ml) << "ML";
+  EXPECT_EQ(0u, err_mmse) << "MMSE";
+}
+
+#if defined(NR_LBEST_F16)
+
+// FP16 seed-centred L-best / full ML against the fp32 kernel (same candidate sets): rounding-level agreement
+TEST(test_llr_2layer, f16_close_to_f32)
+{
+  if (!nr_lbest_f16_enabled())
+    GTEST_SKIP() << "no FP16 vector arithmetic";
+  const uint32_t n = 3276 + 5; // + a last block overlapping the previous one
+  typedef void (*k_t)(c16_t *, c16_t *, c16_t *, c16_t *, int16_t *, c16_t *, uint32_t, int, float);
+  struct {
+    int qm;
+    k_t f32, f16;
+  } ks[] = {{6, nr_qam64_llr_2layer_lbest_f32_simd_w128, nr_qam64_llr_2layer_lbest_f16},
+            {8, nr_qam256_llr_2layer_lbest_f32_simd_w128, nr_qam256_llr_2layer_lbest_f16}};
+  for (auto &k : ks)
+    for (int clean : {0, 1})
+      for (int pattern : {1, 3})
+        for (float lambda : {0.0f, 40.0f}) {
+          // random streams on a consistent Gram (|rho|^2 < P0 P1): gen_inputs' independent rho has det < 0 on many REs, where
+          // the seed only reflects how each kernel floors det
+          Inputs2L in = clean ? gen_clean_inputs(n, 0xF16u + k.qm, k.qm == 6 ? 7 : 15, k.qm == 6 ? 2048 : 1000) : gen_gram_inputs(n, 0xF16u + k.qm);
+          AlignedVector512<int16_t> a((size_t)n * k.qm + 64), b((size_t)n * k.qm + 64);
+          k.f32(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), a.data(), in.rho.data(), n, pattern, lambda);
+          k.f16(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), b.data(), in.rho.data(), n, pattern, lambda);
+          const Fit f = fit_stats(b.data(), a.data(), (size_t)n * k.qm);
+          fprintf(stderr, "[  F16  ] Qm=%d %s pattern %d lambda %.0f: signDisagree=%.4f%% fitScale=%.4f residFrac=%.5f\n", k.qm,
+                  clean ? "clean " : "random", pattern, lambda, f.signDisagree_pct, f.fitScale, f.residFrac);
+          const char *what = clean ? "clean" : "random";
+          EXPECT_LT(f.signDisagree_pct, 0.05) << "Qm=" << k.qm << " " << what << " pattern " << pattern << " lambda " << lambda;
+          EXPECT_NEAR(f.fitScale, 1.0, 0.005) << "Qm=" << k.qm << " " << what << " pattern " << pattern << " lambda " << lambda;
+          EXPECT_LT(f.residFrac, 0.001) << "Qm=" << k.qm << " " << what << " pattern " << pattern << " lambda " << lambda;
+          // REs are independent: a short call (fewer REs than one block) gives the long call's LLRs
+          AlignedVector512<int16_t> d((size_t)5 * k.qm + 64);
+          k.f16(in.s0.data(), in.s1.data(), in.mag.data(), in.magi.data(), d.data(), in.rho.data(), 5, pattern, lambda);
+          EXPECT_EQ(0, memcmp(b.data(), d.data(), (size_t)5 * k.qm * sizeof(int16_t))) << "short call differs from the long one";
+        }
+}
+
+// fused FP16 inner RX against the int16 compensation + detector chain (unfused nr_inner_rx) on noisy 2-layer channels:
+// at a normal input level the same LLR units (best-fit scale ~1) and decisions; at 3x that level, where the int16 MRC
+// sums wrap at this output_shift, the FP16 path still decides the MSBs right
+TEST(test_llr_2layer, fused_f16_units)
+{
+  if (!nr_lbest_f16_enabled())
+    GTEST_SKIP() << "no FP16 vector arithmetic";
+  std::mt19937 rng(0xFE16);
+  std::normal_distribution<double> g(0, 1);
+  for (double amp : {400.0, 1200.0})
+  for (int qm : {6, 8})
+    for (int nb_rx : {2, 4})
+      for (int lbest : {0, 1}) {
+        const uint32_t n = 1272 + 3, bl = (n + 15) & ~15u;
+        const int shift = nb_rx == 2 ? 8 : 9;
+        std::vector<int> sgn[2];
+        AlignedVector512<c16_t> rx(nb_rx * bl), ch(2 * nb_rx * bl);
+        for (uint32_t i = 0; i < n; i++) {
+          double h[2][8][2], x[2][2];
+          for (int l = 0; l < 2; l++) {
+            x[l][0] = (2 * (int)(rng() % (1 << (qm / 2))) - (1 << (qm / 2)) + 1) / (qm == 6 ? 6.48 : 13.04);
+            x[l][1] = (2 * (int)(rng() % (1 << (qm / 2))) - (1 << (qm / 2)) + 1) / (qm == 6 ? 6.48 : 13.04);
+            sgn[l].push_back(x[l][0] > 0 ? 1 : -1);
+            for (int a = 0; a < nb_rx; a++) {
+              h[l][a][0] = g(rng) * amp;
+              h[l][a][1] = g(rng) * amp;
+              ch[(l * nb_rx + a) * bl + i] = {(int16_t)lrint(h[l][a][0]), (int16_t)lrint(h[l][a][1])};
+            }
+          }
+          for (int a = 0; a < nb_rx; a++) {
+            double yr = g(rng) * amp * 0.05, yi = g(rng) * amp * 0.05;
+            for (int l = 0; l < 2; l++) {
+              yr += h[l][a][0] * x[l][0] - h[l][a][1] * x[l][1];
+              yi += h[l][a][0] * x[l][1] + h[l][a][1] * x[l][0];
+            }
+            rx[a * bl + i] = {(int16_t)lrint(yr), (int16_t)lrint(yi)};
+          }
+        }
+        AlignedVector512<c16_t> comp0(bl), comp1(bl), maga(2 * bl), magb(2 * bl), magc(2 * bl), rho(4 * bl);
+        c16_t *rxComp[2] = {comp0.data(), comp1.data()};
+        c16_t *ma[2] = {maga.data(), maga.data() + bl}, *mb[2] = {magb.data(), magb.data() + bl}, *mc[2] = {magc.data(), magc.data() + bl};
+        AlignedVector512<int16_t> r0(bl * qm + 64), r1(bl * qm + 64), f0(bl * qm + 64), f1(bl * qm + 64);
+        int16_t *ref[2] = {r0.data(), r1.data()};
+        nr_channel_compensation(bl, bl, nb_rx, 2, rx.data(), ch.data(), maga.data(), magb.data(), magc.data(), rxComp, rho.data(), (c16_t){32767, 0}, qm, 0, shift);
+        ASSERT_TRUE(nr_inner_rx(n, bl, nb_rx, 2, qm, rx.data(), ch.data(), (c16_t){32767, 0}, rxComp, ma, mb, mc, rho.data() + bl, rho.data() + 2 * bl, shift, false, true, lbest, 1.0f, ref, nullptr, nullptr));
+        nr_inner_rx_2layer_f16(n, bl, nb_rx, rx.data(), ch.data(), (c16_t){32767, 0}, qm, lbest, 1.0f, shift, f0.data(), f1.data(), nullptr, nullptr);
+        for (int l = 0; l < 2; l++) {
+          const Fit f = fit_stats(l ? f1.data() : f0.data(), ref[l], (size_t)n * qm);
+          int er = 0, ef = 0;
+          for (uint32_t i = 0; i < n; i++) {
+            er += (ref[l][i * qm] > 0 ? 1 : -1) != sgn[l][i];
+            ef += ((l ? f1 : f0)[i * qm] > 0 ? 1 : -1) != sgn[l][i];
+          }
+          const char *what = lbest ? "lbest" : "ml";
+          if (amp < 1000) {
+            EXPECT_NEAR(f.fitScale, 1.0, 0.01) << "Qm=" << qm << " nb_rx=" << nb_rx << " " << what << " layer " << l;
+            EXPECT_LT(f.residFrac, 0.01) << "Qm=" << qm << " nb_rx=" << nb_rx << " " << what << " layer " << l;
+            EXPECT_LT(f.signDisagree_pct, 0.5) << "Qm=" << qm << " nb_rx=" << nb_rx << " " << what << " layer " << l;
+            EXPECT_LE(ef, er + 5) << "Qm=" << qm << " nb_rx=" << nb_rx << " " << what << " layer " << l;
+          } else {
+            EXPECT_LT(ef, (int)n / 50) << "high level: Qm=" << qm << " nb_rx=" << nb_rx << " " << what << " layer " << l;
+          }
+        }
+      }
+}
+
+// fused FP16 single-layer inner RX against the int16 compensation + nr_compute_llr chain on noisy channels: at a normal
+// input level the same LLR units and decisions; at 3x that level the FP16 path still decides the first bit right
+TEST(test_llr_2layer, single_layer_f16_units)
+{
+  if (!nr_lbest_f16_enabled())
+    GTEST_SKIP() << "no FP16 vector arithmetic";
+  std::mt19937 rng(0x1F16);
+  std::normal_distribution<double> g(0, 1);
+  for (double amp : {400.0, 1200.0})
+    for (int qm : {2, 4, 6, 8})
+      for (int nb_rx : {1, 2, 4}) {
+        const uint32_t n = 1272 + 3, bl = (n + 15) & ~15u;
+        const int shift = nb_rx == 1 ? 7 : (nb_rx == 2 ? 8 : 9);
+        const int M = 1 << (qm / 2);
+        const double na = qm == 2 ? 0.7071 : qm == 4 ? 1 / sqrt(10.0) : qm == 6 ? 1 / sqrt(42.0) : 1 / sqrt(170.0);
+        AlignedVector512<c16_t> rx(nb_rx * bl), ch(nb_rx * bl);
+        std::vector<int> sgn;
+        for (uint32_t i = 0; i < n; i++) {
+          const double xr = (2 * (int)(rng() % M) - M + 1) * na, xi = (2 * (int)(rng() % M) - M + 1) * na;
+          sgn.push_back(xr > 0 ? 1 : -1);
+          for (int a = 0; a < nb_rx; a++) {
+            const double hr = g(rng) * amp, hi = g(rng) * amp;
+            ch[a * bl + i] = {(int16_t)lrint(hr), (int16_t)lrint(hi)};
+            rx[a * bl + i] = {(int16_t)lrint(hr * xr - hi * xi + g(rng) * amp * 0.05), (int16_t)lrint(hr * xi + hi * xr + g(rng) * amp * 0.05)};
+          }
+        }
+        AlignedVector512<c16_t> comp(bl), maga(bl), magb(bl), magc(bl);
+        c16_t *rxComp[1] = {comp.data()}, *ma[1] = {maga.data()}, *mb[1] = {magb.data()}, *mc[1] = {magc.data()};
+        AlignedVector512<int16_t> ref(bl * qm + 64), f16(bl * qm + 64);
+        int16_t *ls[1] = {ref.data()};
+        nr_channel_compensation(bl, bl, nb_rx, 1, rx.data(), ch.data(), maga.data(), magb.data(), magc.data(), rxComp, nullptr, (c16_t){32767, 0}, qm, 0, shift);
+        ASSERT_TRUE(nr_inner_rx(n, bl, nb_rx, 1, qm, rx.data(), ch.data(), (c16_t){32767, 0}, rxComp, ma, mb, mc, nullptr, nullptr, shift, false, false, 0, 0.0f, ls, nullptr, nullptr));
+        nr_inner_rx_1layer_f16(n, bl, nb_rx, rx.data(), ch.data(), (c16_t){32767, 0}, qm, shift, f16.data(), nullptr);
+        const Fit f = fit_stats(f16.data(), ref.data(), (size_t)n * qm);
+        int er = 0, ef = 0;
+        for (uint32_t i = 0; i < n; i++) {
+          er += (ref[i * qm] > 0 ? 1 : -1) != sgn[i];
+          ef += (f16[i * qm] > 0 ? 1 : -1) != sgn[i];
+        }
+        if (amp < 1000) {
+          EXPECT_NEAR(f.fitScale, 1.0, 0.01) << "Qm=" << qm << " nb_rx=" << nb_rx;
+          EXPECT_LT(f.residFrac, 0.01) << "Qm=" << qm << " nb_rx=" << nb_rx;
+          EXPECT_LT(f.signDisagree_pct, 0.1) << "Qm=" << qm << " nb_rx=" << nb_rx;
+          EXPECT_LE(ef, er + 5) << "Qm=" << qm << " nb_rx=" << nb_rx;
+        } else {
+          EXPECT_LT(ef, (int)n / 50) << "high level: Qm=" << qm << " nb_rx=" << nb_rx;
+        }
+      }
+}
+#endif
+
 int main(int argc, char **argv)
 {
   logInit();
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+

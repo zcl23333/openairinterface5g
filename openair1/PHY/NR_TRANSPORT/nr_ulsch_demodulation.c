@@ -152,45 +152,44 @@ static int get_nb_re_pusch(NR_DL_FRAME_PARMS *frame_parms,
   return re_pusch;
 }
 
-static void inner_rx(PHY_VARS_gNB *gNB,
-                     int slot,
-                     NR_DL_FRAME_PARMS *frame_parms,
-                     NR_gNB_PUSCH *pusch_vars,
-                     const nfapi_nr_pusch_pdu_t *rel15_ul,
-                     c16_t **rxF,
-                     int16_t **llr,
-                     int soffset,
-                     int symbol,
-                     int output_shift,
-                     uint32_t nvar,
-                     uint16_t ptrs_symb_pos,
-                     c16_t cpe,
-                     c16_t *rxFext_slot,
-                     c16_t *chFext_slot)
+// DMRS symbol whose channel estimate a symbol uses
+static int pusch_chest_symbol(const PHY_VARS_gNB *gNB, const nfapi_nr_pusch_pdu_t *rel15_ul, int symbol)
+{
+  if (gNB->chest_time == 0)
+    return (rel15_ul->ul_dmrs_symb_pos >> symbol) & 1 ? symbol : get_valid_dmrs_idx_for_channel_est(rel15_ul->ul_dmrs_symb_pos, symbol);
+  // average of channel estimates stored in first symbol
+  return get_next_dmrs_symbol_in_slot(rel15_ul->ul_dmrs_symb_pos,
+                                      rel15_ul->start_symbol_index,
+                                      rel15_ul->start_symbol_index + rel15_ul->nr_of_symbols);
+}
+
+// RB extraction of one symbol (DMRS / PTRS REs removed) with the channel estimate it uses:
+// rxFext [nb_rx][buffer_length], chFext [nb_layer][nb_rx][buffer_length]
+static void pusch_extract_symbol(PHY_VARS_gNB *gNB,
+                                 NR_DL_FRAME_PARMS *frame_parms,
+                                 NR_gNB_PUSCH *pusch_vars,
+                                 const nfapi_nr_pusch_pdu_t *rel15_ul,
+                                 c16_t **rxF,
+                                 int soffset,
+                                 int symbol,
+                                 uint16_t ptrs_symb_pos,
+                                 int buffer_length,
+                                 c16_t *rxFext,
+                                 c16_t *chFext,
+                                 c16_t *rxFext_slot,
+                                 c16_t *chFext_slot)
 {
   int nb_layer = rel15_ul->nrOfLayers;
   int nb_rx_ant = rel15_ul->param_v4.numSpatialStreamIndices;
   int dmrs_symbol_flag = (rel15_ul->ul_dmrs_symb_pos >> symbol) & 0x01;
-  int buffer_length = ceil_mod(rel15_ul->rb_size * NR_NB_SC_PER_RB, 16);
-  c16_t rxFext[nb_rx_ant][buffer_length] __attribute__((aligned(64)));
-  c16_t chFext[nb_layer][nb_rx_ant][buffer_length] __attribute__((aligned(64)));
-
-  memset(rxFext, 0, sizeof(rxFext));
-  memset(chFext, 0, sizeof(chFext));
-  int dmrs_symbol;
-  if (gNB->chest_time == 0)
-    dmrs_symbol = dmrs_symbol_flag ? symbol : get_valid_dmrs_idx_for_channel_est(rel15_ul->ul_dmrs_symb_pos, symbol);
-  else { // average of channel estimates stored in first symbol
-    int end_symbol = rel15_ul->start_symbol_index + rel15_ul->nr_of_symbols;
-    dmrs_symbol = get_next_dmrs_symbol_in_slot(rel15_ul->ul_dmrs_symb_pos, rel15_ul->start_symbol_index, end_symbol);
-  }
+  int dmrs_symbol = pusch_chest_symbol(gNB, rel15_ul, symbol);
 
   for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
     for (int aatx = 0; aatx < nb_layer; aatx++) {
       nr_ulsch_extract_rbs(rxF[aarx] + soffset + symbol * frame_parms->ofdm_symbol_size,
                            (c16_t *)pusch_vars->ul_ch_estimates[aatx * nb_rx_ant + aarx],
-                           rxFext[aarx],
-                           chFext[aatx][aarx],
+                           rxFext + (size_t)aarx * buffer_length,
+                           chFext + (size_t)(aatx * nb_rx_ant + aarx) * buffer_length,
                            dmrs_symbol * frame_parms->ofdm_symbol_size,
                            dmrs_symbol_flag,
                            rel15_ul,
@@ -203,10 +202,10 @@ static void inner_rx(PHY_VARS_gNB *gNB,
         int nb_re_pusch = NR_NB_SC_PER_RB * rel15_ul->rb_size;
         // Assume assume Tx and Rx = 1
         if (T_ACTIVE(T_GNB_PHY_UL_FD_PUSCH_IQ)) {
-          copy_c16_data_to_slot_memory(rxFext[aarx], rxFext_slot, nb_re_pusch, symbol);
+          copy_c16_data_to_slot_memory(rxFext, rxFext_slot, nb_re_pusch, symbol);
         }
         if (T_ACTIVE(T_GNB_PHY_UL_FD_CHAN_EST_DMRS_INTERPL)) {
-          copy_c16_data_to_slot_memory(chFext[aatx][aarx], chFext_slot, nb_re_pusch, symbol);
+          copy_c16_data_to_slot_memory(chFext, chFext_slot, nb_re_pusch, symbol);
         }
       }
 #endif
@@ -310,11 +309,12 @@ static void inner_rx(PHY_VARS_gNB *gNB,
           const int32_t sq = (int32_t)(32767.0 * sin(arg));
           for (int aarx = 0; aarx < nb_rx_ant; aarx++) {
             for (int i = 0; i < nre; i++) {
-              const int64_t vr = (int64_t)rxFext[aarx][i].r, vi = (int64_t)rxFext[aarx][i].i;
+              const size_t vidx = (size_t)aarx * buffer_length + i;
+              const int64_t vr = (int64_t)rxFext[vidx].r, vi = (int64_t)rxFext[vidx].i;
               const int64_t qr = (vr * cq - vi * sq) >> 15;
               const int64_t qi = (vr * sq + vi * cq) >> 15;
-              rxFext[aarx][i].r = (int16_t)qr;
-              rxFext[aarx][i].i = (int16_t)qi;
+              rxFext[vidx].r = (int16_t)qr;
+              rxFext[vidx].i = (int16_t)qi;
             }
           }
         }
@@ -334,30 +334,95 @@ static void inner_rx(PHY_VARS_gNB *gNB,
       }
     }
   }
+}
+
+// Returns true iff it wrote the final layer-demapped + descrambled codeword LLRs straight into
+// llr_cw (shared nr_inner_rx detectors); the caller then skips its demap + unscramble/demux pass.
+// llr_cw is this symbol's slice of the UE's ulsch_llrs (or NULL to keep the per-layer path via
+// llr[]); scramble is the matching descrambling-sequence slice.
+static bool inner_rx(PHY_VARS_gNB *gNB,
+                     int slot,
+                     NR_DL_FRAME_PARMS *frame_parms,
+                     NR_gNB_PUSCH *pusch_vars,
+                     const nfapi_nr_pusch_pdu_t *rel15_ul,
+                     c16_t **rxF,
+                     int16_t **llr,
+                     int soffset,
+                     int symbol,
+                     int output_shift,
+                     uint32_t nvar,
+                     uint16_t ptrs_symb_pos,
+                     c16_t cpe,
+                     c16_t *rxFext_slot,
+                     c16_t *chFext_slot,
+                     int16_t *llr_cw,
+                     const int16_t *scramble)
+{
+  int nb_layer = rel15_ul->nrOfLayers;
+  int nb_rx_ant = rel15_ul->param_v4.numSpatialStreamIndices;
+  int buffer_length = ceil_mod(rel15_ul->rb_size * NR_NB_SC_PER_RB, 16);
+  c16_t rxFext[nb_rx_ant][buffer_length] __attribute__((aligned(64)));
+  c16_t chFext[nb_layer][nb_rx_ant][buffer_length] __attribute__((aligned(64)));
+
+  memset(rxFext, 0, sizeof(rxFext));
+  memset(chFext, 0, sizeof(chFext));
+  pusch_extract_symbol(gNB,
+                       frame_parms,
+                       pusch_vars,
+                       rel15_ul,
+                       rxF,
+                       soffset,
+                       symbol,
+                       ptrs_symb_pos,
+                       buffer_length,
+                       &rxFext[0][0],
+                       &chFext[0][0][0],
+                       rxFext_slot,
+                       chFext_slot);
   c16_t rho[nb_layer][nb_layer][buffer_length] __attribute__((aligned(64)));
   c16_t rxF_ch_maga[nb_layer][buffer_length] __attribute__((aligned(64)));
   c16_t rxF_ch_magb[nb_layer][buffer_length] __attribute__((aligned(64)));
   c16_t rxF_ch_magc[nb_layer][buffer_length] __attribute__((aligned(64)));
 
-  memset(rho, 0, sizeof(rho));
-  for (int i = 0; i < nb_layer; i++)
-    memset(&pusch_vars->rxdataF_comp[i][symbol * buffer_length], 0, sizeof(int32_t) * buffer_length);
+  // Fused single-layer inner RX (OAI_FUSE): skip the standalone MRC compensation; nr_inner_rx_1layer
+  // in the LLR stage below does MRC+LLR tiled in L1 (no rxComp/mag round-trip, PTRS CPE applied
+  // inline). Same shared kernel as the UE. CP-OFDM only: transform precoding's freq-eq/idft sits
+  // between compensation and LLR. The fused path never writes rxdataF_comp, so the scope's PUSCH IQ
+  // view (and ulsim's rxsigF0_comp dump) is stale under OAI_FUSE.
+  static int fuse_env = -1;
+  if (fuse_env < 0) {
+    const char *e = getenv("OAI_FUSE");
+    fuse_env = e ? atoi(e) : 0;
+  }
+  const bool fuse_1layer = fuse_env && (nb_layer == 1) && (rel15_ul->transform_precoding != transformPrecoder_enabled);
+  // 2-layer near-ML (pusch_mimo_receiver = lbest | ml) fuses MRC + rho + joint ML-LLR the same way;
+  // the 2-layer MMSE receiver is not fused.
+  const nr_pusch_mimo_rx_t mimo_rx = nr_pusch_mimo_rx_resolve(gNB->pusch_mimo_rx, rel15_ul->qam_mod_order, nb_rx_ant);
+  // CPUs running the 2-layer detector in FP16 fuse 64/256QAM by default (nr_inner_rx_2layer_f16: no int16 compensation)
+  const bool fuse_2layer_ml = (fuse_env || (nr_lbest_f16_enabled() && rel15_ul->qam_mod_order >= 6)) && (nb_layer == 2)
+                              && (mimo_rx != NR_PUSCH_RX_MMSE);
 
-  nr_channel_compensation(buffer_length,
-                          buffer_length,
-                          nb_rx_ant,
-                          nb_layer,
-                          rxFext,
-                          chFext,
-                          rxF_ch_maga,
-                          rxF_ch_magb,
-                          rxF_ch_magc,
-                          pusch_vars->rxdataF_comp,
-                          (nb_layer > 1) ? rho : NULL,
-                          cpe,
-                          rel15_ul->qam_mod_order,
-                          symbol,
-                          output_shift);
+  if (!fuse_1layer && !fuse_2layer_ml) {
+    memset(rho, 0, sizeof(rho));
+    for (int i = 0; i < nb_layer; i++)
+      memset(&pusch_vars->rxdataF_comp[i][symbol * buffer_length], 0, sizeof(int32_t) * buffer_length);
+
+    nr_channel_compensation(buffer_length,
+                            buffer_length,
+                            nb_rx_ant,
+                            nb_layer,
+                            rxFext,
+                            chFext,
+                            rxF_ch_maga,
+                            rxF_ch_magb,
+                            rxF_ch_magc,
+                            pusch_vars->rxdataF_comp,
+                            (nb_layer > 1) ? rho : NULL,
+                            cpe,
+                            rel15_ul->qam_mod_order,
+                            symbol,
+                            output_shift);
+  }
 
 
   if (nb_layer == 1 && rel15_ul->transform_precoding == transformPrecoder_enabled && rel15_ul->qam_mod_order <= 6) {
@@ -372,53 +437,68 @@ static void inner_rx(PHY_VARS_gNB *gNB,
     nr_idft((int32_t *)&pusch_vars->rxdataF_comp[0][symbol * buffer_length], pusch_vars->ul_valid_re_per_slot[symbol]);
   }
   /* PTRS processing and start_meas(ulsch_llr) now happen earlier, per upstream's ptrs refactor */
+  const uint32_t valid_re = pusch_vars->ul_valid_re_per_slot[symbol];
+  const int mod = rel15_ul->qam_mod_order;
+  const bool ml2 = (nb_layer == 2) && (mimo_rx != NR_PUSCH_RX_MMSE);
+  if (nb_layer == 1 || ml2) {
+    // Single layer, or 2-layer near-ML (pusch_mimo_receiver = lbest | ml): the detector set shared
+    // with the UE. With llr_cw it writes the layer-demapped, descrambled codeword directly.
+    c16_t *rxComp[nb_layer], *mag_a[nb_layer], *mag_b[nb_layer], *mag_c[nb_layer];
+    for (int l = 0; l < nb_layer; l++) {
+      rxComp[l] = &pusch_vars->rxdataF_comp[l][symbol * buffer_length];
+      mag_a[l] = rxF_ch_maga[l];
+      mag_b[l] = rxF_ch_magb[l];
+      mag_c[l] = rxF_ch_magc[l];
+    }
+    nr_inner_rx(valid_re,
+                buffer_length,
+                nb_rx_ant,
+                nb_layer,
+                mod,
+                rxFext,
+                chFext,
+                cpe,
+                rxComp,
+                mag_a,
+                mag_b,
+                mag_c,
+                ml2 ? rho[0][1] : NULL,
+                ml2 ? rho[1][0] : NULL,
+                output_shift,
+                fuse_1layer || fuse_2layer_ml,
+                ml2,
+                mimo_rx == NR_PUSCH_RX_LBEST ? (gNB->pusch_mimo_hires ? 2 : 1) : 0,
+                ml2 ? nr_2layer_seed_lambda(nvar, output_shift) : 0,
+                llr,
+                scramble,
+                llr_cw);
+    return llr_cw != NULL;
+  }
   if (nb_layer == 2) {
-    if (gNB->pusch_mimo_rx != NR_PUSCH_RX_MMSE) {
-      nr_compute_ML_llr((c16_t *)&pusch_vars->rxdataF_comp[0][symbol * buffer_length],
-                        (c16_t *)&pusch_vars->rxdataF_comp[1][symbol * buffer_length],
-                        rxF_ch_maga[0],
-                        rxF_ch_maga[1],
-                        llr[0],
-                        llr[1],
+    // 2-layer linear MMSE: the L = 1 member of the L-best family
+    nr_compute_MMSE_llr(&pusch_vars->rxdataF_comp[0][symbol * buffer_length],
+                        &pusch_vars->rxdataF_comp[1][symbol * buffer_length],
+                        rho[0][0],
                         rho[0][1],
                         rho[1][0],
-                        pusch_vars->ul_valid_re_per_slot[symbol],
-                        rel15_ul->qam_mod_order,
-                        gNB->pusch_mimo_rx == NR_PUSCH_RX_LBEST);
-    } else {
-      // Fused Gram-fed 2-layer MMSE + scalar LLR (L=1). Replaces {nr_mmse_2layers + scalar loop}.
-      nr_compute_MMSE_llr(pusch_vars->rxdataF_comp,
-                          buffer_length,
-                          buffer_length,
-                          nb_rx_ant,
-                          nb_layer,
-                          rxF_ch_maga,
-                          rxF_ch_magb,
-                          rxF_ch_magc,
-                          chFext,
-                          rel15_ul->rb_size,
-                          rel15_ul->qam_mod_order,
-                          pusch_vars->log2_maxh,
-                          symbol,
-                          pusch_vars->ul_valid_re_per_slot[symbol],
-                          nvar,
-                          rho[0][0],
-                          rho[0][1],
-                          rho[1][0],
-                          rho[1][1],
-                          llr);
-    }
-  }
-  if (nb_layer != 2) // 2-layer 256QAM MMSE is now handled inside nr_compute_MMSE_llr above
-    for (int aatx = 0; aatx < nb_layer; aatx++)
-           nr_compute_llr(&pusch_vars->rxdataF_comp[aatx][symbol * buffer_length],
+                        rho[1][1],
+                        llr[0],
+                        llr[1],
+                        valid_re,
+                        mod,
+                        nr_2layer_seed_lambda(nvar, output_shift));
+  } else {
+    for (int aatx = 0; aatx < nb_layer; aatx++) // >2 layers: per-layer LLR on the MRC'd stream
+      nr_compute_llr(&pusch_vars->rxdataF_comp[aatx][symbol * buffer_length],
                      rxF_ch_maga[aatx],
                      rxF_ch_magb[aatx],
                      rxF_ch_magc[aatx],
                      llr[aatx],
-                     pusch_vars->ul_valid_re_per_slot[symbol],
+                     valid_re,
                      symbol,
-                     rel15_ul->qam_mod_order);
+                     mod);
+  }
+  return false;
 }
 
 typedef struct {
@@ -634,6 +714,7 @@ typedef struct puschSymbolProc_s {
   int16_t **scrambling_sequences;
   int *layer_offsets;
   int layers_attenuation;
+  const bool *skip; ///< symbols handled elsewhere (inner-RX offload), or NULL
 } puschSymbolProc_t;
 
 static inline void unscramble_helper(const int16_t *llr_in, const int16_t *seq, int16_t *llr_out, int num_llr)
@@ -755,16 +836,32 @@ static void nr_pusch_symbol_processing(void *arg)
   int slot = rdata->slot;
   NR_gNB_PUSCH *pusch_vars = rdata->pusch_vars;
   for (int symbol = rdata->startSymbol; symbol < rdata->startSymbol + rdata->numSymbols; symbol++) {
-    if (pusch_vars->ul_valid_re_per_slot[symbol] == 0)
+    if (pusch_vars->ul_valid_re_per_slot[symbol] == 0 || (rdata->skip && rdata->skip[symbol]))
       continue;
     int soffset = (slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
-    int buffer_length = ceil_mod(pusch_vars->ul_valid_re_per_slot[symbol] * NR_NB_SC_PER_RB, 16);
-    int16_t llrs[rel15_ul->nrOfLayers][ceil_mod(buffer_length * rel15_ul->qam_mod_order, 64)] __attribute__((aligned(32)));
+    // LLRs per layer: the symbol's REs, rounded up for the SIMD tails, times the largest modulation order of the group
+    int qm_max = rel15_ul->qam_mod_order;
+    for (int u = 0; u < rdata->group_size; u++)
+      qm_max = max(qm_max, rdata->rel15_ul_group[u]->qam_mod_order);
+    const int buffer_length = ceil_mod(ceil_mod(pusch_vars->ul_valid_re_per_slot[symbol], 16) * qm_max, 64);
+    int16_t llrs[rel15_ul->nrOfLayers][buffer_length] __attribute__((aligned(32)));
     int16_t *llrss[rel15_ul->nrOfLayers];
     for (int l = 0; l < rel15_ul->nrOfLayers; l++)
       llrss[l] = llrs[l];
 
-    inner_rx(gNB,
+    // Fold layer demap + descramble into the fused kernels' store when the symbol needs no UCI
+    // demultiplexing and carries a single UE: then this symbol's LLRs go straight into the UE's
+    // ulsch_llrs at the same offset/sequence the unscramble pass below would use. inner_rx returns
+    // whether it did (only its fused paths do); otherwise the per-layer path + post-pass run.
+    const nr_uci_mapping_t *map0 = &rdata->map_uci[0];
+    int16_t *llr_cw = NULL;
+    const int16_t *scramble = NULL;
+    if (rdata->group_size == 1 && map0->d_ack[symbol] == 0 && map0->d_csi1[symbol] == 0 && map0->d_csi2[symbol] == 0) {
+      llr_cw = &rdata->pusch_vars_group[0]->ulsch_llrs[map0->ulsch_offset[symbol]];
+      scramble = rdata->scrambling_sequences[0] + pusch_vars->llr_offset[symbol] * rdata->rel15_ul_group[0]->nrOfLayers;
+    }
+
+    const bool cw_written = inner_rx(gNB,
              slot,
              frame_parms,
              pusch_vars,
@@ -778,7 +875,11 @@ static void nr_pusch_symbol_processing(void *arg)
              rdata->ptrs_symb_pos,
              rdata->ptrs_cpe[symbol],
              rdata->rxFext_slot_mem,
-             rdata->pusch_ch_est_dmrs_interpl_slot_mem);
+             rdata->pusch_ch_est_dmrs_interpl_slot_mem,
+             llr_cw,
+             scramble);
+    if (cw_written)
+      continue; // layer demap + descramble already folded into the store
 
     int nb_re_pusch = pusch_vars->ul_valid_re_per_slot[symbol];
     for (int u = 0; u < rdata->group_size; u++) {
@@ -799,7 +900,8 @@ static void nr_pusch_symbol_processing(void *arg)
     }
   }
   // Task running in // completed
-  completed_task_ans(rdata->ans);
+  if (rdata->ans) // NULL: run inline (offload fallback)
+    completed_task_ans(rdata->ans);
 }
 
 static uint32_t average_u32(const uint32_t *x, uint16_t size)
@@ -891,6 +993,191 @@ static rate_match_info_uci_t get_uci_on_pusch_info(const nfapi_nr_pusch_pdu_t *p
 
   uci_info.G_ulsch = G - uci_info.E_uci_CSI1 - uci_info.E_uci_CSI2 - (uci_info.O_ack > 2 ? uci_info.E_uci_ACK : 0);
   return uci_info;
+}
+
+static int irx_detector(nr_pusch_mimo_rx_t rx)
+{
+  return rx == NR_PUSCH_RX_MMSE ? NR_IRX_DET_MMSE : rx == NR_PUSCH_RX_ML ? NR_IRX_DET_ML : NR_IRX_DET_LBEST;
+}
+
+// Allocation REs (channel-estimate indices) that nr_ulsch_extract_rbs keeps on a symbol, in its order; returns their
+// count, or 0 when it keeps them all (the identity)
+static int pusch_data_re_map(const nfapi_nr_pusch_pdu_t *p, int symbol, uint16_t ptrs_symb_pos, uint16_t *map)
+{
+  const int nb_re = NR_NB_SC_PER_RB * p->rb_size;
+  int n = 0;
+  if (IS_BIT_SET(ptrs_symb_pos, symbol)) {
+    const uint k_ptrs = p->pusch_ptrs.ptrs_freq_density;
+    const uint k_rb_ref = get_ptrs_k_RB(p->rb_size, k_ptrs, p->rnti);
+    const uint k_re_ref = p->pusch_ptrs.ptrs_ports_list[0].ptrs_re_offset;
+    for (uint rb = 0; rb < p->rb_size; rb++)
+      for (uint k = 0; k < NR_NB_SC_PER_RB; k++)
+        if ((rb - k_rb_ref) % k_ptrs || k != k_re_ref)
+          map[n++] = rb * NR_NB_SC_PER_RB + k;
+    return n;
+  }
+  if (!((p->ul_dmrs_symb_pos >> symbol) & 1))
+    return 0;
+  const int delta = get_delta(get_dmrs_port(0, p->dmrs_ports), p->dmrs_config_type);
+  for (int idx = 0; idx < nb_re; idx++)
+    if (p->dmrs_config_type == pusch_dmrs_type1 ? (idx & 1) == 1 - delta : (idx % 6 != 2 * delta && idx % 6 != 2 * delta + 1))
+      map[n++] = idx;
+  return n;
+}
+
+// Data REs of one offloaded symbol gathered from rxdataF into the RX staging, when the module reads staged RX
+typedef struct {
+  c16_t *const *rxF;
+  int offset, nb_rx, stride, nb_re;
+  const uint16_t *map; // NULL: the identity
+  c16_t *rx;
+  task_ans_t *ans;
+} irx_gather_t;
+
+static void irx_gather_symbol(void *arg)
+{
+  irx_gather_t *e = arg;
+  for (int aarx = 0; aarx < e->nb_rx; aarx++) {
+    const c16_t *src = e->rxF[aarx] + e->offset;
+    c16_t *dst = e->rx + (size_t)aarx * e->stride;
+    if (!e->map)
+      memcpy(dst, src, sizeof(*dst) * e->nb_re);
+    else
+      for (int i = 0; i < e->nb_re; i++)
+        dst[i] = src[e->map[i]];
+  }
+  if (e->ans)
+    completed_task_ans(e->ans);
+}
+
+// Inner RX of the symbols marked in off[] on the offload module, one batch. The module reads each symbol's data REs
+// through the symbol's RE map, from rxdataF itself (registered once) or, if it reads staged RX faster, from the RX
+// staging gathered here (one thread-pool task per symbol, the last one inline). Staged as well: the RE maps, the channel
+// estimate of each DMRS symbol once, and the packed descrambling bits once. The module then writes the layer-demapped,
+// descrambled LLRs into ulsch_llrs, as the CPU path does for these symbols.
+static int pusch_irx_offload(PHY_VARS_gNB *gNB,
+                             nr_irx_ctx_t *ctx,
+                             const bool *off,
+                             NR_DL_FRAME_PARMS *frame_parms,
+                             NR_gNB_PUSCH *pusch_vars,
+                             const nfapi_nr_pusch_pdu_t *rel15_ul,
+                             const nr_uci_mapping_t *map,
+                             int16_t *ulsch_llrs,
+                             int slot,
+                             uint16_t ant_port_start,
+                             uint16_t ptrs_symb_pos,
+                             const c16_t *cpe,
+                             uint32_t nvar,
+                             int output_shift,
+                             c16_t *rxFext_slot)
+{
+  const nr_irx_interface_t *irx = &gNB->irx;
+  const int nl = rel15_ul->nrOfLayers, qm = rel15_ul->qam_mod_order;
+  const int nb_rx = rel15_ul->param_v4.numSpatialStreamIndices;
+  const int nb_re = NR_NB_SC_PER_RB * rel15_ul->rb_size;
+  const int stride = ceil_mod(nb_re, 16);
+  const int soffset = (slot % RU_RX_SLOT_DEPTH) * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size;
+  const int start_re = (rel15_ul->rb_start + rel15_ul->bwp_start) * NR_NB_SC_PER_RB;
+  c16_t **rxF = gNB->common_vars.rxdataF + ant_port_start;
+  if (nb_rx > NR_IRX_MAX_RX)
+    return -1;
+  // the RU's rxdataF ring (nr_init_ru.c); no-op once registered
+  bool direct = true;
+  for (int aarx = 0; aarx < nb_rx; aarx++) {
+    const int r = irx->register_host(rxF[aarx], sizeof(c16_t) * RU_RX_SLOT_DEPTH * frame_parms->symbols_per_slot * frame_parms->ofdm_symbol_size);
+    if (r < 0)
+      return -1;
+    direct &= r == 0;
+  }
+  nr_irx_sym_t sym[NR_IRX_MAX_SYM];
+  irx_gather_t gather[NR_IRX_MAX_SYM];
+  int ch_symbol[NR_IRX_MAX_CH], nb_ch = 0;
+  uint32_t nb_bits = 0;
+  int n = 0;
+  for (int symbol = rel15_ul->start_symbol_index; symbol < rel15_ul->start_symbol_index + rel15_ul->nr_of_symbols; symbol++) {
+    if (!off[symbol])
+      continue;
+    // channel estimate of the symbol: staged once per DMRS symbol
+    const int dmrs = pusch_chest_symbol(gNB, rel15_ul, symbol);
+    int c = 0;
+    while (c < nb_ch && ch_symbol[c] != dmrs)
+      c++;
+    if (c == nb_ch) {
+      if (nb_ch == NR_IRX_MAX_CH)
+        return -1;
+      ch_symbol[nb_ch++] = dmrs;
+      c16_t *ch = irx->staging(ctx, c, NR_IRX_STAGING_CH);
+      for (int r = 0; r < nl * nb_rx; r++) // [layer][rx]
+        memcpy(ch + (size_t)r * stride,
+               (c16_t *)pusch_vars->ul_ch_estimates[r] + dmrs * frame_parms->ofdm_symbol_size,
+               sizeof(*ch) * nb_re);
+    }
+    uint16_t *re_map = irx->staging(ctx, n, NR_IRX_STAGING_REMAP);
+    const int nb_map = pusch_data_re_map(rel15_ul, symbol, ptrs_symb_pos, re_map);
+    const int offset = soffset + symbol * frame_parms->ofdm_symbol_size + start_re;
+#if T_TRACER
+    if (T_ACTIVE(T_GNB_PHY_UL_FD_PUSCH_IQ)) {
+      c16_t rx0[nb_re];
+      for (int i = 0; i < (nb_map ? nb_map : nb_re); i++)
+        rx0[i] = rxF[0][offset + (nb_map ? re_map[i] : i)];
+      copy_c16_data_to_slot_memory(rx0, rxFext_slot, nb_re, symbol);
+    }
+#endif
+    const uint32_t len = pusch_vars->ul_valid_re_per_slot[symbol];
+    const uint32_t bit0 = pusch_vars->llr_offset[symbol] * nl;
+    nb_bits = max(nb_bits, bit0 + len * nl * qm);
+    sym[n] = (nr_irx_sym_t){.re_map = nb_map ? re_map : NULL,
+                            .chF = irx->staging(ctx, c, NR_IRX_STAGING_CH),
+                            .scramble = irx->staging(ctx, 0, NR_IRX_STAGING_SCRAMBLE),
+                            .scramble_offset = bit0,
+                            .llr_cw = &ulsch_llrs[map->ulsch_offset[symbol]],
+                            .length = len,
+                            .stride = stride,
+                            .ch_stride = stride,
+                            .cpe = cpe[symbol]};
+    if (direct) {
+      for (int aarx = 0; aarx < nb_rx; aarx++)
+        sym[n].rx_ant[aarx] = rxF[aarx] + offset;
+    } else {
+      gather[n] = (irx_gather_t){.rxF = rxF,
+                                 .offset = offset,
+                                 .nb_rx = nb_rx,
+                                 .stride = stride,
+                                 .nb_re = nb_map ? nb_map : nb_re,
+                                 .map = nb_map ? re_map : NULL,
+                                 .rx = irx->staging(ctx, n, NR_IRX_STAGING_RX)};
+      sym[n].rxF = gather[n].rx;
+    }
+    n++;
+  }
+  if (n == 0)
+    return 0;
+  // packed Gold sequence of the codeword (nr_codeword_unscrambling_init), bit n = codeword bit n
+  const uint32_t nb_words = (nb_bits + 31) / 32;
+  memcpy(irx->staging(ctx, 0, NR_IRX_STAGING_SCRAMBLE),
+         gold_cache((rel15_ul->rnti << 15) + rel15_ul->data_scrambling_id, nb_words),
+         sizeof(uint32_t) * nb_words);
+  if (!direct) {
+    task_ans_t ans;
+    if (n > 1) // join_task_ans waits even for zero jobs
+      init_task_ans(&ans, n - 1);
+    for (int k = 0; k < n - 1; k++) {
+      gather[k].ans = &ans;
+      pushTpool(&gNB->threadPool, (task_t){.func = &irx_gather_symbol, .args = &gather[k]});
+    }
+    gather[n - 1].ans = NULL;
+    irx_gather_symbol(&gather[n - 1]);
+    if (n > 1)
+      join_task_ans(&ans);
+  }
+
+  const nr_irx_params_t p = {.nb_layers = nl,
+                             .nb_rx = nb_rx,
+                             .mod_order = qm,
+                             .detector = irx_detector(nr_pusch_mimo_rx_resolve(gNB->pusch_mimo_rx, qm, nb_rx)),
+                             .output_shift = output_shift,
+                             .lambda = nr_2layer_seed_lambda(nvar, output_shift)};
+  return irx->run(ctx, sym, n, &p);
 }
 
 int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
@@ -1206,14 +1493,15 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
 
   // 2-layer: the receivers' metrics are quadratic in rxdataF_comp/ch_mag/rho, so the input level is
   // capped (nr_2layer_log2_maxh) instead of tracking the channel amplitude without bound.
-  if (total_layers == 2 && gNB->pusch_mimo_rx == NR_PUSCH_RX_MMSE)
-    joint_pv->log2_maxh =
-        nr_2layer_log2_maxh(avgs) + nr_mmse_llr_maxh_off(rel15_ul_ref->qam_mod_order) + log2_approx(num_sp_streams >> 1);
-  else if (total_layers == 2)
-    // 2-layer ML / L-best: mod-order-dependent LLR-hotness offset (a uniform -2 tuned for 256QAM
-    // over-heats the lower orders and loses the ML gain) plus the antenna-gain term. Same table as the UE.
+  if (total_layers == 2)
+    // All 2-layer receivers (ML, L-best and the MMSE = L-best at L = 1) share the LLR scale and this offset table:
+    // mod-order-dependent LLR hotness (a uniform -2 tuned for 256QAM over-heats the lower orders and loses the ML
+    // gain) plus the antenna-gain term. The MMSE takes the full-ML entry: the one-bit-hotter L-best 64QAM value
+    // over-drives its LLRs (2x2 AWGN, MCS 22). Same table as the UE.
     joint_pv->log2_maxh = nr_2layer_log2_maxh(avgs)
-                          + nr_ml_llr_maxh_off(rel15_ul_ref->qam_mod_order, gNB->pusch_mimo_rx == NR_PUSCH_RX_LBEST)
+                          + nr_ml_llr_maxh_off(rel15_ul_ref->qam_mod_order,
+                                               nr_pusch_mimo_rx_resolve(gNB->pusch_mimo_rx, rel15_ul_ref->qam_mod_order, num_sp_streams)
+                                                   == NR_PUSCH_RX_LBEST)
                           + log2_approx(num_sp_streams >> 1);
   else
     joint_pv->log2_maxh = (log2_approx(avgs) >> 1) + 1 + log2_approx(num_sp_streams >> 1);
@@ -1231,6 +1519,23 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   stop_meas(&gNB->rx_pusch_init_stats);
 
   start_meas(&gNB->rx_pusch_symbol_processing_stats);
+  // Inner-RX offload: the 1- or 2-layer data symbols of a single UE that carry no UCI (those whose codeword LLRs the CPU
+  // path also writes directly) go to the module in one batch while the CPU tasks below process the others. Transform
+  // precoding stays on the CPU (frequency equalization and IDFT between compensation and LLRs).
+  const int layers_attenuation = total_layers ? log2_approx(max_ch >> 11) : 0;
+  bool irx_off[NR_SYMBOLS_PER_SLOT] = {false};
+  nr_irx_ctx_t *irx_ctx = NULL;
+  const int nb_rx_ref = rel15_ul_ref->param_v4.numSpatialStreamIndices;
+  const int irx_nl = rel15_ul_ref->nrOfLayers;
+  if (gNB->irx.run && group_size == 1 && (irx_nl == 2 || (irx_nl == 1 && rel15_ul_ref->transform_precoding != transformPrecoder_enabled))
+      && gNB->irx.supported(irx_nl,
+                            nb_rx_ref,
+                            rel15_ul_ref->qam_mod_order,
+                            irx_detector(nr_pusch_mimo_rx_resolve(gNB->pusch_mimo_rx, rel15_ul_ref->qam_mod_order, nb_rx_ref)))
+      && (irx_ctx = gNB->irx.acquire())) {
+    for (int s = rel15_ul_ref->start_symbol_index; s < end_symbol; s++)
+      irx_off[s] = joint_pv->ul_valid_re_per_slot[s] && !map_uci[0].d_ack[s] && !map_uci[0].d_csi1[s] && !map_uci[0].d_csi2[s];
+  }
   int numSymbols = gNB->num_pusch_symbols_per_thread;
   int total_res = 0;
   int const loop_iter = CEILIDIV(rel15_ul_ref->nr_of_symbols, numSymbols);
@@ -1238,10 +1543,31 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
   task_ans_t ans;
   init_task_ans(&ans, loop_iter);
 
+  // fields common to the symbol tasks (and to the inline CPU fallback of the offload)
+  const puschSymbolProc_t task_common = {.gNB = gNB,
+                                         .frame_parms = frame_parms,
+                                         .rel15_ul = &joint_pdu,
+                                         .pusch_vars = joint_pv,
+                                         .map_uci = map_uci,
+                                         .slot = slot,
+                                         .nvar = nvar,
+                                         .ptrs_symb_pos = ptrs_info.ptrs_symbols,
+                                         .ptrs_cpe = cpe,
+                                         .ant_port_start = ant_port_start,
+                                         .pusch_ch_est_dmrs_interpl_slot_mem = pusch_ch_est_dmrs_interpl_slot_mem,
+                                         .rxFext_slot_mem = rxFext_slot_mem,
+                                         .group_size = group_size,
+                                         .rel15_ul_group = rel15_ul_group,
+                                         .pusch_vars_group = pusch_vars_group,
+                                         .scrambling_sequences = scrambling_sequences_arr,
+                                         .layer_offsets = layer_offset,
+                                         .layers_attenuation = layers_attenuation,
+                                         .skip = irx_ctx ? irx_off : NULL};
   int sz_arr = 0;
   for (uint8_t task_index = 0; task_index < loop_iter; task_index++) {
     int symbol = task_index * numSymbols + rel15_ul_ref->start_symbol_index;
     int res_per_task = 0;
+    int cpu_res = 0; // REs left to the CPU task (the offloaded symbols are not)
     for (int s = 0; s < numSymbols && s + symbol < end_symbol; s++) {
       int curr_sym = symbol + s;
       if (curr_sym == rel15_ul_ref->start_symbol_index) {
@@ -1254,34 +1580,18 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
         joint_pv->llr_offset[curr_sym] = prev_offset + (prev_re * mod_order);
       }
       res_per_task += joint_pv->ul_valid_re_per_slot[curr_sym];
+      if (!irx_off[curr_sym])
+        cpu_res += joint_pv->ul_valid_re_per_slot[curr_sym];
     }
     total_res += res_per_task;
-    if (res_per_task > 0) {
+    if (cpu_res > 0) {
       puschSymbolProc_t *rdata = &arr[sz_arr];
-      rdata->ans = &ans;
       ++sz_arr;
-
-      rdata->gNB = gNB;
-      rdata->frame_parms = frame_parms;
-      rdata->rel15_ul = &joint_pdu;
-      rdata->slot = slot;
+      *rdata = task_common;
+      rdata->ans = &ans;
       rdata->startSymbol = symbol;
       // Last task processes remainder symbols
       rdata->numSymbols = task_index == loop_iter - 1 ? rel15_ul_ref->nr_of_symbols - (loop_iter - 1) * numSymbols : numSymbols;
-      rdata->pusch_vars = joint_pv;
-      rdata->ptrs_symb_pos = ptrs_info.ptrs_symbols;
-      rdata->ptrs_cpe = cpe;
-      rdata->nvar = nvar;
-      rdata->ant_port_start = ant_port_start;
-      rdata->rxFext_slot_mem = rxFext_slot_mem;
-      rdata->pusch_ch_est_dmrs_interpl_slot_mem = pusch_ch_est_dmrs_interpl_slot_mem;
-      rdata->group_size = group_size;
-      rdata->rel15_ul_group = rel15_ul_group;
-      rdata->pusch_vars_group = pusch_vars_group;
-      rdata->scrambling_sequences = scrambling_sequences_arr;
-      rdata->layer_offsets = layer_offset;
-      rdata->layers_attenuation = total_layers ? log2_approx(max_ch >> 11) : 0;
-      rdata->map_uci = map_uci;
 
       if (rel15_ul_ref->pdu_bit_map & PUSCH_PDU_BITMAP_PUSCH_PTRS) {
         nr_pusch_symbol_processing(rdata);
@@ -1304,6 +1614,36 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
     }
   } // symbol loop
 
+  if (irx_ctx) {
+    const int ret = pusch_irx_offload(gNB,
+                                      irx_ctx,
+                                      irx_off,
+                                      frame_parms,
+                                      joint_pv,
+                                      &joint_pdu,
+                                      &map_uci[0],
+                                      pusch_vars_group[0]->ulsch_llrs,
+                                      slot,
+                                      ant_port_start,
+                                      ptrs_info.ptrs_symbols,
+                                      cpe,
+                                      nvar,
+                                      joint_pv->log2_maxh + layers_attenuation,
+                                      rxFext_slot_mem);
+    gNB->irx.release(irx_ctx);
+    if (ret != 0) { // the offloaded symbols on the CPU after all
+      LOG_E(PHY, "%d.%d inner RX offload failed (%d), symbols processed on the CPU\n", frame, slot, ret);
+      bool cpu_only[NR_SYMBOLS_PER_SLOT];
+      for (int s = 0; s < NR_SYMBOLS_PER_SLOT; s++)
+        cpu_only[s] = !irx_off[s];
+      puschSymbolProc_t r = task_common;
+      r.startSymbol = rel15_ul_ref->start_symbol_index;
+      r.numSymbols = rel15_ul_ref->nr_of_symbols;
+      r.skip = cpu_only;
+      r.ans = NULL;
+      nr_pusch_symbol_processing(&r);
+    }
+  }
   // Complete symbol processing before copying its IQ and interpolated channel estimates.
   join_task_ans(&ans);
 
