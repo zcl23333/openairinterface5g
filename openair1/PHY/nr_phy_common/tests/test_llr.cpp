@@ -12,14 +12,6 @@ extern "C" {
 struct configmodule_interface_s;
 struct configmodule_interface_s *uniqCfg = NULL;
 
-void exit_function(const char *file, const char *function, const int line, const char *s, const int assert)
-{
-  if (assert) {
-    abort();
-  } else {
-    exit(EXIT_SUCCESS);
-  }
-}
 #include "openair1/PHY/TOOLS/tools_defs.h"
 #include "openair1/SIMULATION/TOOLS/sim.h"
 }
@@ -434,7 +426,8 @@ void test_function_ml_llr(uint8_t mod_order, uint32_t nb_re)
                       rho0.data(),
                       rho1.data(),
                       n,
-                      mod_order);
+                      mod_order,
+                      0); // full ML kernels (the L-best ones are covered by test_llr_2layer)
   };
 
   // one extra LLR past the padded length for the sentinel

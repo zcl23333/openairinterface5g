@@ -346,6 +346,7 @@ void nr_schedule_rx_prach(PHY_VARS_gNB *gNB, int SFN, int Slot, nfapi_nr_prach_p
                             Slot,
                             bitmap,
                             gNB->frame_parms.nb_antennas_rx,
+                            gNB->common_vars.num_beams_period,
                             gNB->common_vars.beam_id);
       prach.ant_start = ant_start;
     }
@@ -456,6 +457,7 @@ rx_prach_out_t rx_nr_prach(const prach_item_t *in, int occasion)
   const int NCS = in->pdu.num_cs;
   const int prach_fmt = in->pdu.prach_format;
   const int N_ZC = in->prach_sequence_length == 0 ? 839 : 139;
+  const int dft_sz = N_ZC == 839 ? 1024 : 256;
 
   LOG_D(NR_PHY_RACH,
         "L1 PRACH RX: rooSequenceIndex %d, numRootSeqeuences %d, NCS %d, N_ZC %d, format %d \n",
@@ -479,13 +481,13 @@ rx_prach_out_t rx_nr_prach(const prach_item_t *in, int occasion)
   // Adapt the NCS (zero-correlation zones) with oversampling factor e.g. 1024/839
   int NCS2 = N_ZC == 839 ? (NCS << 10) / 839 : (NCS << 8) / 139;
 
+  // An unrestricted NCS=0 preamble uses its own root and the full correlation window.
   if (NCS2 == 0)
-    NCS2 = N_ZC;
+    NCS2 = NCS == 0 && in->restricted_set == 0 ? dft_sz : N_ZC;
 
   int old_offset = INT_MIN;
   int preamble_offset = 0, preamble_offset_old = 99, preamble_shift = 0, preamble_index0 = 0, numshift = 0,
       first_nonzero_root_idx = 0;
-  const int dft_sz = N_ZC == 839 ? 1024 : 256;
   uint64_t prach_ifft[dft_sz] __attribute__((aligned(32)));
 
   // we look only for the max RACH, discard any other one in same slot

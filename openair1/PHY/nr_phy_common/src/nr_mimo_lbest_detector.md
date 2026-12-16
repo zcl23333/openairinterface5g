@@ -2,7 +2,9 @@
 
 Design note for the L-best 2-layer kernels and the >2-layer hybrid detector in
 `nr_compute_llr.c`. Self-contained derivation so the reasoning is version-controlled
-and not dependent on any external notes/session.
+and not dependent on any external notes/session. Sections 1–5 are the algorithm;
+Section 7 is the production implementation (fixed-point, the 128/256/512-bit SIMD
+family, gating, and validation).
 
 ## 1. System model and ML metric
 
@@ -38,8 +40,9 @@ x_2*(x_1) = Q_S( (z_2 − conj(ρ_12) x_1) / ρ_22 )          (Q_S = slice to ne
 So `g(x_1) = max over candidate x_1 of d(x_1, x_2*(x_1))`. Enumerating all `M` values of
 `x_1` (M = points/layer) gives **exact 2-layer ML at O(M)** (not O(M²)). Taking only the
 `L ≤ M` candidates nearest a linear (ZF/MMSE) seed gives the reduced **L-best** search.
-This is `nr_qam{16,64,256}_llr_2layer_lbest` (float) and `nr_qam64_llr_2layer_lbest_q15`
-/ `_simd16` (fixed-point/SIMD), and the generic `nr_lbest_2layer_re`.
+This is `nr_qam{16,64,256}_llr_2layer_lbest` (float reference) and, for **64QAM and
+256QAM**, the production fixed-point/SIMD kernels `nr_qam{64,256}_llr_2layer_lbest_q15_simd16`
+(§7).
 
 ## 3. The continuous approximation collapses to ZF (for any N)
 
@@ -115,14 +118,13 @@ problem — never needs an explicit matrix inverse.
 The conditional slice is what decouples per-candidate cost from constellation order, so at a
 fixed `L` the hybrid *operation count* is roughly the same for 16/64/256QAM; only the candidate
 count and the output-bit packing differ. These are op-counts, **not wall-clock** — see §7 for
-which kernels are actually fixed-point/SIMD (production) vs scalar `float` (analysis-only).
-256QAM's regular alignment would make it a good SIMD target, but no such kernel exists yet.
+which kernels are fixed-point/SIMD (production: 2-layer 64QAM and 256QAM) vs scalar `float`
+(analysis-only: the 16QAM 2-layer and all >2-layer references), and §7c for measured wall-clock.
 
 ## 6. Measured gains (channel dependence)
 
-**Methodology (important).** ML is enabled by the dlsim `-E` flag (`ue->do_ml`); `OAI_LBEST`
-only selects the *kernel variant*. Both are required — without `-E` the receiver silently runs
-MMSE. Compare at a **well-scaled tx amplitude** (`-Q30`, ~2× the low `-Q36` default): the MMSE
+**Methodology (important).** The DL receiver is selected with `nr_dlsim -E mmse|ml|lbest`
+(`nr-uesoftmodem --pdsch-mimo-receiver`); without it the UE runs MMSE. Compare at a **well-scaled tx amplitude** (`-Q30`, ~2× the low `-Q36` default): the MMSE
 path is fixed-point (int16) while the ML kernels are float, so at low amplitude MMSE is
 quantization-limited and the comparison is unfair.
 
@@ -143,43 +145,44 @@ artifact and are retracted; 2-layer and 256QAM gains need re-measuring under `-E
 **Rank/conditioning:** 256QAM with ≥2 layers needs ≥4 RX; below that neither ML nor MMSE converges
 on TDL — physics, not a detector issue.
 
-### 6a. Reduced-search (L-best) viability — under revision
+### 6a. Reduced-search (L-best) viability — resolved
 
 An earlier verdict held that the 2-layer reduced search (`L < M`) loses several dB on correlated
-TDL channels and is usable only on low-correlation / flat channels (the case-6 code comment still
-says this). **That is now suspect.** Those measurements were taken with *cool* LLR scaling, which
-depresses BLER regardless of the search. With the hot `-2` ML `log2_maxh` (§7a) the reduced
-search's *bit decisions* are in fact faithful on TDL-A — the float ground-truth comparator
-measured `<0.35%` sign disagreement between the 9-candidate reduced search and exact full-ML on
-TDL-A.
+TDL channels and is usable only on low-correlation / flat channels. **That verdict was an
+LLR-scaling artifact.** Those measurements used *cool* LLR scaling, which depresses BLER regardless
+of the search. With the hot `-2` ML `log2_maxh` (§7a) the reduced search is faithful on 3GPP TDL:
+the float ground-truth comparator measures `<0.35%` sign disagreement (64QAM) between the
+9-candidate (3×3) reduced search and exact full-ML on TDL-A, and the **256QAM 3×3/9-candidate
+L-best matches the full 256-point max-log ML in coded BLER on TDL-A (verified UE + gNB)** — a
+~28× candidate reduction with no BLER loss. So the 3×3 reduced search is the ML default for both
+64QAM and 256QAM (`OAI_LBEST_PAT`=0 / `OAI_LBEST_PAT256`=1), not a flat-channel-only option.
 
-**Working hypothesis (pending the `L`-sweep):** with hot LLRs the reduced search is near-ML on
-realistic 3GPP channels, not just flat ones — which would restore the complexity-reduction
-rationale. To confirm, sweep `L` (full vs reduced) at `-2` and check the BLER curves track; the
-key target is **256QAM reduced-`L` at 4T4R**, where full search is O(256) and no SIMD kernel
-exists. Caveat: as `L` shrinks the empty-subset `±NR_LBEST_Q_LLR_SAT` fallback fires more often
-(overconfident LLRs), so "tracks full-ML" must be judged on **BLER**, not sign agreement alone.
-Treat all pre-revision channel-dependence numbers as measured with cool LLRs.
+The one real caveat is the empty-subset fallback: when a bit value has no candidate in the searched
+window, the LLR must come from elsewhere. 64QAM uses a saturating `±NR_LBEST_Q_LLR_SAT` (rarely
+fires from a 3×3 window). 256QAM's coarse/MSB bits are *never* spanned by a local 3×3 window, so a
+hard saturation there would be systematically wrong — this is what the **graded-MSB fallback**
+(§7b) fixes.
 
 ## 7. Implementation / gating
 
-All gated behind `OAI_LBEST` (default off → production full-search/MMSE, unchanged). Wired in
-the **UE RX (downlink PDSCH)** path only so far (`nr_dlsch_demodulation.c`,
-`phy_procedures_nr_ue.c`); the **gNB RX (uplink PUSCH)** is a TODO (kernels are shared).
+Selected per direction: UE `--pdsch-mimo-receiver` / `nr_dlsim -E` (default `mmse`), gNB
+`pusch_mimo_receiver` / `nr_ulsim -D` (default `lbest`). Wired into
+**both** RX directions — UE RX (downlink PDSCH: `nr_dlsch_demodulation.c`, `phy_procedures_nr_ue.c`)
+and gNB RX (uplink PUSCH: `nr_ulsch_demodulation.c`) — via the shared kernels in `nr_compute_llr.c`.
 
-- `OAI_LBEST=1` — master switch.
-- `OAI_LBEST_PAT` — 64QAM 2-layer candidate pattern (0=3×3 full-BLER, 1=6-cand, 2=5-plus).
-- `OAI_LBEST_L256` — 256QAM 2-layer candidate count (default 256 = full ML).
+- `OAI_LBEST_PAT` — 64QAM 2-layer candidate pattern (0=3×3 [ML default], 1=6-cand, 2=5-plus).
+- `OAI_LBEST_PAT256` — 256QAM 2-layer candidate set (0=5×5/25, **1=3×3/9 [ML default]**, 2=5-plus, 3=full 16×16 ML).
 - `OAI_LBEST3` (1=hybrid, 2=full-ML ref) and `OAI_LBEST_L3` — 3-layer.
+- `OAI_LBEST_W512`/`_W256`/`_W128` — x86 SIMD-width override for A/B timing (see §7b).
+- `OAI_LBEST_DBG` / `_DBG256` — float-reference comparator, analysis only (§7a).
 
-**Kernel implementation status.** Only the **2-layer 64QAM** path is production-grade fixed-point:
-the int16 full-search `nr_qam64_llr_2layer` and the int16/SIMD reduced-search
-`nr_qam64_llr_2layer_lbest_q15_simd16`. **Every other L-best/hybrid kernel is scalar `float`,
-analysis-only** — the 2-layer 16QAM/256QAM refs (`nr_qam{16,256}_llr_2layer_lbest`) and all
->2-layer kernels (`nr_qam_llr_3layer_hybrid` / `_ml`). In particular there is **no fixed-point or
-SIMD 256QAM kernel** (full *or* reduced): 256QAM ML runs entirely on the float reference, so its
-dlsim results characterize the *algorithm*, not production speed — a production reduced-`L` 256QAM
-kernel would still have to be written.
+**Kernel implementation status.** The **2-layer 64QAM and 256QAM** paths are production-grade
+fixed-point/SIMD: the reduced-search `nr_qam{64,256}_llr_2layer_lbest_q15_simd16` (both with a
+128/256/512-bit SIMD family, §7b) plus the int16 full-search `nr_qam64_llr_2layer`. The
+`nr_qam{16,64,256}_llr_2layer_lbest` **float** kernels are the reference/validation model. The
+2-layer **16QAM** path (`nr_qam16_llr_2layer`) and all **>2-layer** kernels
+(`nr_qam_llr_3layer_hybrid` / `_ml`) remain scalar `float`, analysis-only — SIMD-izing the 3/4-layer
+hybrid is future work (§9).
 
 ### 7a. LLR scaling and the analysis knobs
 
@@ -206,12 +209,76 @@ current behaviour, so a normal build is unchanged):
 
 - **`OAI_ML_MAXH_OFF=<n>`** (`nr_dlsch_demodulation.c`, default `-2`) — overrides the ML-branch
   `log2_maxh` offset above, for sweeping ML LLR hotness without a rebuild.
-- **`OAI_LBEST_DBG=1`** (`nr_compute_llr.c`, 64QAM 2-layer case) — recomputes layer-0 LLRs with the
-  exact float full-ML reference (`nr_qam64_llr_2layer_lbest`, L=64) on the *same* inputs and prints,
-  per ~200k LLRs: sign disagreement, mean |LLR|, int8-clip fraction, best-fit scale vs the reference,
-  and post-scale residual. Used to prove the fixed-point kernels against ground truth — it showed the
-  legacy full-search is faithful (`fitScale≈1.0`) while the reduced-search L-best runs hot, mostly via
-  its overconfident ±`NR_LBEST_Q_LLR_SAT` empty-subset fallback rather than a clean scale factor.
+- **`OAI_LBEST_DBG=1`** / **`OAI_LBEST_DBG256=1`** (`nr_compute_llr.c`, 64QAM / 256QAM 2-layer) —
+  recomputes layer-0 LLRs with the float reference (`nr_qam{64,256}_llr_2layer_lbest`) on the *same*
+  inputs and prints, per ~200k LLRs: sign disagreement, mean |LLR|, int8-clip fraction, best-fit scale
+  vs the reference, and post-scale residual. This is the ground-truth check for the fixed-point kernels
+  (the same statistic the ctest in §7d applies). After the graded-MSB fallback (§7b), 256QAM tracks the
+  reference cleanly (`fitScale≈1.0`, low residual); 64QAM's coarser 3×3 window still runs somewhat hot.
+
+### 7b. Width-parameterized SIMD family (128 / 256 / 512-bit) and the 256QAM fallback
+
+The two production kernels are written **once** and instantiated at three vector widths, so the same
+source compiles to NEON (aarch64), AVX2, and AVX-512:
+
+- `nr_lbest_simd_width.h` — the width abstraction: for `NRLB_W ∈ {128, 256, 512}` it defines the
+  vector types, the `NRLB_MM(op)` intrinsic prefix, the name mangling (`_w128/_w256/_w512`), and the
+  cross-lane helpers (`widen`/`pack32`/`load` deinterleave / `store_llr` transpose).
+- `nr_lbest_simd.c` — the 64QAM and 256QAM kernel bodies, elementwise ops via `NRLB_MM(...)`,
+  cross-lane via the `nrlbw_*` helpers. The build compiles it once per width (`-DNRLB_W=128/256/512`)
+  into separate objects (`nr_lbest_simd_w*`), declared in `nr_lbest_simd.h`.
+
+**Runtime selection** (`nr_lbest_simd_width_mode`, announced once on stderr): aarch64 runs **w128**
+natively (SIMDe→NEON, avoiding the inefficient 256→2×128 emulation); x86 runs **w256** by default,
+with **`OAI_LBEST_W512=1`** opting into AVX-512 (compiled in only when `__AVX512{F,BW,VL}__` is a build
+target). `OAI_LBEST_W256/_W128` downgrade for A/B timing or NEON regression on x86. **All widths are
+bit-exact** — verified by the ctest (§7d) and the deterministic gNB (identical BER across widths).
+
+**AVX-512 specifics.** AVX-512 breaks the 128/256 vector-mask model: integer/float compares return
+k-masks (lifted back to vectors with `movm`), there is no vector-mask `blendv` (emulated with
+`movepi8_mask` + `mask_blend`, i.e. `vpmovb2m`+`vpblendmb`), and `round_ps`→`roundscale_ps`. These are
+localized in the width header's `NRLB_BLENDV/CMPGT16/CMPEQ16/CMPPS_SI/ROUNDPS` wrappers so the `.inc`
+bodies are unchanged. w512 is **opt-in** because the gain is datapath-dependent (§7c).
+
+**256QAM graded-MSB fallback.** A local 3×3 window around the seed spans the fine (LSB) bits of a
+PAM-16 axis but *never* the coarse/MSB bits. Rather than emit a hard `±sat` for an unspanned bit
+(systematically wrong), the kernel emits a **graded per-axis LLR** `g·[(l1*−e)² − (l0*−e)²]` computed
+in closed form from the soft seed estimate `e` (nearest level with the bit = 0 vs = 1). This is what
+makes the 3×3/9-candidate 256QAM search match full 256-point ML in BLER.
+
+### 7c. Measured performance
+
+Single-thread `RX PUSCH LLR`, 2-layer, 273 PRB, gNB ulsim. **L-best vs full-ML** (the candidate
+reduction; ISA-independent gain — larger on narrower/slower cores):
+
+| Box | ISA | full-ML | L-best | speedup |
+|---|---|---|---|---|
+| EPYC Turin 9575F | AVX2 (w256) | 1192 µs | 837 µs | 1.4× |
+| GH200 (Neoverse V2) | NEON (w128) | 6187 µs | 1966 µs | 3.1× |
+| DGX Spark (GB10) | NEON (w128) | 12648 µs | 3336 µs | 3.8× |
+
+**AVX-512 (w256 → w512)**, single-thread LLR line: the gain is real only on a **true 512-bit
+datapath**, and is capped for 256QAM by the k-mask emulation (§7b):
+
+| Part | datapath | 64QAM | 256QAM |
+|---|---|---|---|
+| EPYC Turin 9575F | true 512 | 1.26× | 1.05× |
+| Ryzen AI MAX+ 395 (Strix Halo) | 2×256 double-pump | 1.13× | ~1.0× (wash) |
+
+At full core load (Turin −C8, whole RX-PUSCH wall) the 64QAM w512 gain dilutes to ~1.14×. Hence w512
+is opt-in, not default. **Real-time:** the gNB is TDD with dominant DL, so the budget per UL slot is
+the UL-slot *period* (≈2.5 ms for DDDSU @30 kHz), not one 500 µs slot — DGX Spark −C8 (RX-PUSCH
+1.8 ms wall) fits, and Turin (−C8 total gNB RX 500 µs) has large margin; LDPC offloads to GPU on
+GPU-equipped boxes.
+
+### 7d. Validation
+
+- **ctest `test_llr_2layer`** (`openair1/PHY/NR_TRANSPORT/tests/`, `-DENABLE_TESTS=ON`): (A) **width
+  equivalence** — `w128 == w256 == w512` bit-identical (memcmp) for 64/256QAM and all patterns; (B)
+  **fidelity vs the float model** — the §7a best-fit-scale / residual / sign-disagreement statistic on
+  clean constellation inputs (observed: 64QAM 0 % sign flips, residFrac 0.29; 256QAM 0 %, residFrac 0).
+- **Deterministic gNB ulsim** (`OAI_RNGSEED`) + `OAI_LBEST_DBG/_DBG256` — the on-real-channel check,
+  used to confirm width bit-exactness and float-model tracking end-to-end.
 
 ## 8. References
 
@@ -238,9 +305,18 @@ evaluation on 3GPP TDL/CDL channels (the literature is mostly uncoded BER on i.i
 
 ## 9. Open items
 
-- Kernels: QPSK 3/4-layer (exhaustive); 16QAM 3/4-layer (hybrid; is reduced-L worthwhile?);
-  64QAM 4-layer (nested deflation); 256QAM multi-layer (likely ≥4RX + MMSE — verify first).
-- SIMD the 3-layer hybrid (deflate → existing SIMD 2-layer kernel for 16/64QAM).
-- Wire the same hooks into the gNB RX (uplink PUSCH), 2- and 4-layer.
-- Eval methodology: closed-loop PMI in nr_dlsim (and TPMI for nr_ulsim); audit UE PMI and
-  gNB TPMI estimation + usage (both suspected suboptimal) — upstream of the detector work.
+Done since the first draft: production fixed-point/SIMD **256QAM** 2-layer kernel; the
+**128/256/512-bit** SIMD family incl. **AVX-512**; graded-MSB 256QAM fallback; wiring into the
+**gNB RX (PUSCH)**; the `test_llr_2layer` ctest.
+
+Remaining:
+- **>2-layer SIMD**: the 3/4-layer hybrid is still scalar float — SIMD-ize it (deflate → the existing
+  2-layer SIMD kernel). Then the next PR: 4-layer (nested deflation), QPSK/16QAM 3/4-layer coverage.
+- **Interferer-slice approximation** (2-layer): the one remaining lever to cut per-candidate cost
+  further; backend-agnostic (helps NEON most). Not bit-exact — needs TDL BLER validation before default.
+- **256QAM AVX-512**: only ~1.05× on true-512 (§7c) because compares/blends round-trip through vectors;
+  a native-k-mask reduction would lift it toward the 64QAM ratio (do only if a 256QAM-512 load needs it).
+- **QPSK/16QAM 2-layer**: no float reference exists, so they lack the §7d validation — add float refs
+  first, then the same fidelity test applies.
+- **Eval methodology**: closed-loop PMI in nr_dlsim (and TPMI for nr_ulsim); audit UE PMI and gNB TPMI
+  estimation + usage (both suspected suboptimal) — upstream of the detector work.
