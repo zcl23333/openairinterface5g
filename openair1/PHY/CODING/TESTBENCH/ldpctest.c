@@ -121,6 +121,10 @@ one_measurement_t test_ldpc(short max_iterations,
 
   t_nrLDPC_dec_params decParams[MAX_NUM_DLSCH_SEGMENTS] = {0};
 
+  /* The decoder API takes a t_nrLDPC_time_stats*, so keep a valid object to pass;
+   * the stage timers that used to fill it are gone (2ccd16b510) and nothing reads
+   * it any more.  Not NULL: ldpctest dlopens libldpc<xxx>.so on request and an
+   * older build's decoder still writes into it. */
   t_nrLDPC_time_stats decoder_profiler = {0};
 
   int32_t n_iter = 0;
@@ -130,19 +134,6 @@ one_measurement_t test_ldpc(short max_iterations,
   reset_meas(&tprep);
   reset_meas(&tparity);
   reset_meas(&toutput);
-  // Reset Decoder profiles
-  reset_meas(&decoder_profiler.llr2llrProcBuf);
-  reset_meas(&decoder_profiler.llr2CnProcBuf);
-  reset_meas(&decoder_profiler.cnProc);
-  reset_meas(&decoder_profiler.cnProcPc);
-  reset_meas(&decoder_profiler.bnProc);
-  reset_meas(&decoder_profiler.bnProcPc);
-  reset_meas(&decoder_profiler.cn2bnProcBuf);
-  reset_meas(&decoder_profiler.bn2cnProcBuf);
-  reset_meas(&decoder_profiler.llrRes2llrOut);
-  reset_meas(&decoder_profiler.llr2bit);
-  // reset_meas(&decoder_profiler.total);
-
   // determine number of bits in codeword
   if (Kprime > 3840) {
     BG = 1;
@@ -574,43 +565,8 @@ common_tail:
 #undef LDPC_MX
   }
   fflush(stderr);
-  /* [ldpc-dec] 9-stage decode timing (the profiler has always accumulated
-   * this but never printed it). cnProc/bnProc/cn2bn/bn2cn are per-iteration
-   * timers (trials = iteration count), while llr2llr/llr2cn/out are per-call
-   * timers, so everything is converted to us/call to line up with the total. */
-  {
-    const t_nrLDPC_time_stats *P = &decoder_profiler;
-    const double calls = (double)P->llr2CnProcBuf.trials;   /* +1 per decode */
-    if (calls > 0) {
-      const double f = 1.0 / calls / cpu_freq_GHz / 1000.0; /* ticks -> us/call */
-      const double llr2llr = P->llr2llrProcBuf.diff * f, llr2cn = P->llr2CnProcBuf.diff * f;
-      const double cn = P->cnProc.diff * f,     cnpcc = P->cnProcPc.diff * f;
-      const double cn2bn = P->cn2bnProcBuf.diff * f, bnpc = P->bnProcPc.diff * f;
-      const double bn = P->bnProc.diff * f,     bn2cn = P->bn2cnProcBuf.diff * f;
-      const double out = P->llrRes2llrOut.diff * f;
-      const double sum = llr2llr + llr2cn + cn + cnpcc + cn2bn + bnpc + bn + bn2cn + out;
-      fflush(stdout);
-      fprintf(stderr,
-              "[ldpc-dec] calls=%.0f iters/call=%.2f us/call: "
-              "llr2llr=%6.2f llr2cn=%6.2f cnProc=%6.2f cnProcPc=%6.2f cn2bn=%6.2f "
-              "bnProcPc=%6.2f bnProc=%6.2f bn2cn=%6.2f out=%6.2f SUM=%7.2f\n",
-              calls, (double)P->cnProc.trials / calls,
-              llr2llr, llr2cn, cn, cnpcc, cn2bn, bnpc, bn, bn2cn, out, sum);
-      fflush(stderr);
-    }
-  }
   printf("\n");
   print_meas(&ret.time_decoder, "ldpc_decoder", NULL, NULL);
-  print_meas(&decoder_profiler.llr2llrProcBuf, "llr2llrProcBuf", NULL, NULL);
-  print_meas(&decoder_profiler.llr2CnProcBuf, "llr2CnProcBuf", NULL, NULL);
-  print_meas(&decoder_profiler.cnProc, "cnProc (per iteration)", NULL, NULL);
-  print_meas(&decoder_profiler.cnProcPc, "cnProcPc (per iteration)", NULL, NULL);
-  print_meas(&decoder_profiler.bnProc, "bnProc (per iteration)", NULL, NULL);
-  print_meas(&decoder_profiler.bnProcPc, "bnProcPc(per iteration)", NULL, NULL);
-  print_meas(&decoder_profiler.cn2bnProcBuf, "cn2bnProcBuf (per iteration)", NULL, NULL);
-  print_meas(&decoder_profiler.bn2cnProcBuf, "bn2cnProcBuf (per iteration)", NULL, NULL);
-  print_meas(&decoder_profiler.llrRes2llrOut, "llrRes2llrOut", NULL, NULL);
-  print_meas(&decoder_profiler.llr2bit, "llr2bit", NULL, NULL);
   printf("\n");
 
   return ret;

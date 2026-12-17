@@ -138,9 +138,11 @@ static inline uint32_t nrLDPC_decoder_core(int8_t* p_llr,
     int8_t *llrRes       = llrRes_s;
     int8_t *llrProcBuf   = llrProcBuf_s;
 
-    /* [ldpc-lt] optional re-placement of the flooding working set: banked TCM
-     * (OAI_LDPC_TCM=1) or a 128-byte aligned heap slab (OAI_LDPC_TCM=2).  The
-     * stock code path is untouched when the knob is off. */
+    /* The flooding working set -- 4 x NR_LDPC_SIZE_CN_PROC_BUF +
+     * 2 x NR_LDPC_MAX_NUM_LLR, 539392 B with the 128-byte rounding of sbuf below --
+     * is placed in the TCM bank pair of the A100 core this thread runs on
+     * (nrLDPC_tcm.h: [0, 544 KiB) of the pair).  nrLDPC_tcm_slab() silently falls
+     * back to the 128-byte aligned heap on cpu < 8, or when that pair is taken. */
     if (nrLDPC_flood_tcm_mode()) {
       const size_t ebuf = NR_LDPC_SIZE_CN_PROC_BUF;
       const size_t sbuf = (size_t)((NR_LDPC_MAX_NUM_LLR + 127) & ~127);
