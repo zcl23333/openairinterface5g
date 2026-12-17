@@ -10,19 +10,16 @@
 #include "nr_dci.h"
 #include "nr_sch_dmrs.h"
 #include "PHY/MODULATION/nr_modulation.h"
+#include "PHY/NR_REFSIG/nr_refsig.h"
 #include "PHY/NR_REFSIG/dmrs_nr.h"
 #include "PHY/NR_REFSIG/ptrs_nr.h"
-
-/* upstream moved this helper out of ptrs_nr.h; keep a local copy */
-static inline uint8_t is_ptrs_symbol(uint8_t l, uint16_t ptrs_symbols)
-{
-  return ((ptrs_symbols >> l) & 1);
-}
 #include "common/utils/nr/nr_common.h"
 #include "PHY/NR_TRANSPORT/nr_transport_common_proto.h"
+#include "PHY/nr_phy_common/inc/nr_phy_meas.h"
 #include "executables/softmodem-common.h"
 #include "SCHED_NR/sched_nr.h"
 
+#include "utils.h"
 #include <simde/x86/avx512.h>
 #define USE128BIT
 
@@ -415,7 +412,7 @@ static inline void do_onelayer(NR_DL_FRAME_PARMS *frame_parms,
   /* calculate if current symbol is PTRS symbols */
   int ptrs_symbol = 0;
   if (rel15->pduBitmap & 0x1) {
-    ptrs_symbol = is_ptrs_symbol(l_symbol, dlPtrsSymPos);
+    ptrs_symbol = IS_BIT_SET(dlPtrsSymPos, l_symbol);
   }
 
   if (ptrs_symbol) {
@@ -507,6 +504,22 @@ static inline void do_onelayer(NR_DL_FRAME_PARMS *frame_parms,
   return;
 }
 
+/* PMI of RB rb of the block and the number of consecutive RBs from rb sharing it (one PRG when prg_size > 0, the
+   whole block otherwise, all identity), precoded in one call: the scheduler sets prg_size = rbSize, so this is
+   usually the whole block, and longer calls amortise the per-call cost of the precoding kernels. */
+static inline int pmi_run(const nfapi_nr_tx_precoding_and_beamforming_t *pb, int rb, int rb_size, int *pmi)
+{
+  if (pb->prg_size == 0) {
+    *pmi = 0;
+    return rb_size - rb;
+  }
+  *pmi = pb->prgs_list[rb / pb->prg_size].pm_idx;
+  int n = 1;
+  while (rb + n < rb_size && pb->prgs_list[(rb + n) / pb->prg_size].pm_idx == *pmi)
+    n++;
+  return n;
+}
+
 static inline void do_txdataF(c16_t **txdataF,
                               int symbol_sz,
                               c16_t txdataF_precoding[][symbol_sz],
@@ -522,16 +535,8 @@ static inline void do_txdataF(c16_t **txdataF,
   uint16_t subCarrier = get_block_start_sc(rb_start, rel15->BWPStart, symbol_sz);
   const nfapi_nr_tx_precoding_and_beamforming_t *pb = &rel15->precodingAndBeamforming;
   while (rb < rb_size) {
-    // get pmi info
-    const int pmi = (pb->prg_size > 0) ? (pb->prgs_list[(int)rb / pb->prg_size].pm_idx) : 0;
-    const int pmi2 = (rb < (rb_size - 1) && pb->prg_size > 0) ? (pb->prgs_list[(int)(rb + 1) / pb->prg_size].pm_idx) : -1;
-    const int pmi3 = (rb < (rb_size - 2) && pb->prg_size > 0) ? (pb->prgs_list[(int)(rb + 2) / pb->prg_size].pm_idx) : -1;
-    const int pmi4 = (rb < (rb_size - 3) && pb->prg_size > 0) ? (pb->prgs_list[(int)(rb + 3) / pb->prg_size].pm_idx) : -1;
-
-    // If pmi of next RB and pmi of current RB are the same, we do 2 RB in a row
-    // if pmi differs, or current rb is the end (rb_size - 1), than we do 1 RB in a row
-    int rb_step0 = pmi == pmi2 ? 2 : 1;
-    const int rb_step = rb_step0 == 2 && pmi3 == pmi && pmi4 == pmi ? 4 : rb_step0;
+    int pmi;
+    const int rb_step = pmi_run(pb, rb, rb_size, &pmi);
     const int re_cnt = NR_NB_SC_PER_RB * rb_step;
     if (pmi == 0) { // unitary Precoding
       if (ant < rel15->nrOfLayers)
@@ -568,6 +573,332 @@ static inline void do_txdataF(c16_t **txdataF,
     rb += rb_step;
   } // RB loop: while(rb < rb_size)
 }
+
+/* The 2-port/2-layer butterfly precoder is faster than the generic per-antenna
+   kernel only where the generic complex multiply-accumulate is comparatively
+   expensive: on x86 (AVX2/AVX-512), and on aarch64 cores WITHOUT the fused
+   rounding multiply-accumulate (vqrdmlah/vqrdmlsh, i.e. pre-ARMv8.1 such as
+   Cortex-A72). On aarch64 cores WITH QRDMX (Cortex-A76+, Neoverse N/V, GH200)
+   the fused MAC makes the generic path cheaper, so the fast path measurably
+   regresses there and is disabled. The kernel itself stays compiled on all
+   targets (validated by the nr_modulation unit test). */
+#if defined(__AVX2__) || (defined(__aarch64__) && !defined(__ARM_FEATURE_QRDMX))
+#define NR_PDSCH_2X2_FASTPATH 1
+#else
+#define NR_PDSCH_2X2_FASTPATH 0
+#endif
+
+/* The cross-polar fast paths share their per-layer complex multiplies between the two
+   polarisations, so unlike the 2x2 butterfly the win is fewer MACs rather than cheaper
+   ones -- the QRDMX argument above does not apply, and they are enabled on every aarch64
+   core as well as on x86. Note the 2x2 butterfly never covers this case: it is dispatched
+   only at num_log_ports == 2, so before this path a 4-port allocation ran the generic
+   per-port kernel on every target.
+
+   Precoding at 273 PRB / 4 ports, single-threaded, against that generic kernel, ranks 2-4:
+   1.10-1.45x on a Cortex-A72, 1.21-1.41x on a Cortex-A78AE, 1.50-1.60x on a Cortex-X925,
+   2.1-2.6x on a Xeon Gold 6433N, 2.6-3.3x on a Xeon Gold 6154, and at ranks 2 and 4 1.36-1.39x on a
+   SpacemiT X100 (RVV, VLEN 256) and 1.14-1.34x on an A100 (VLEN 1024).  The narrow NEON register
+   file is what limits the ARM cores: six accumulators plus eight weight registers plus four
+   input pointers spill at rank 4 on the A72 (its worst case, 1.10x), where the x86 tiers,
+   with more and wider registers, do best. */
+#if defined(__aarch64__) || defined(__AVX2__) || (defined(__riscv) && defined(__riscv_vector))
+#define NR_PDSCH_2X4_FASTPATH 1
+#endif
+
+#ifdef NR_PDSCH_2X2_FASTPATH
+/* Fast path of do_txdataF() for the 2 antenna-port / 2-layer case: fills both
+   antenna ports in a single pass using the radix-2 butterfly precoder, sharing
+   the layer loads between the two outputs. See nr_layer_precoder_2x2_simd(). */
+static inline void do_txdataF_2x2(c16_t **txdataF,
+                                  int symbol_sz,
+                                  c16_t txdataF_precoding[][symbol_sz],
+                                  PHY_VARS_gNB *gNB,
+                                  const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15,
+                                  int ant0,
+                                  int ant1,
+                                  int rb_start,
+                                  int rb_size,
+                                  int txdataF_offset_per_symbol)
+{
+  NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
+  int rb = 0;
+  uint16_t subCarrier = get_block_start_sc(rb_start, rel15->BWPStart, symbol_sz);
+  const nfapi_nr_tx_precoding_and_beamforming_t *pb = &rel15->precodingAndBeamforming;
+  c16_t *out0 = &txdataF[ant0][txdataF_offset_per_symbol];
+  c16_t *out1 = &txdataF[ant1][txdataF_offset_per_symbol];
+  while (rb < rb_size) {
+    int pmi;
+    const int rb_step = pmi_run(pb, rb, rb_size, &pmi);
+    const int re_cnt = NR_NB_SC_PER_RB * rb_step;
+    if (pmi == 0) { // unitary precoding: port i carries layer i
+      memcpy(&out0[subCarrier], &txdataF_precoding[0][subCarrier], re_cnt * sizeof(**txdataF));
+      memcpy(&out1[subCarrier], &txdataF_precoding[1][subCarrier], re_cnt * sizeof(**txdataF));
+    } else { // non-unitary precoding via 2x2 butterfly
+      AssertFatal(frame_parms->nb_antennas_tx > 1, "No precoding can be done with a single antenna port\n");
+      nfapi_nr_pm_pdu_t *pmi_pdu = &gNB->gNB_config.pmi_list.pmi_pdu[pmi - 1]; // pmi 0 is identity matrix
+      AssertFatal(pmi == pmi_pdu->pm_idx, "PMI %d doesn't match to the one in precoding matrix %d\n", pmi, pmi_pdu->pm_idx);
+      AssertFatal(pmi_pdu->num_ant_ports == 2 && pmi_pdu->numLayers == 2,
+                  "2x2 precoder fast path expects 2 ports / 2 layers, got %d ports / %d layers\n",
+                  pmi_pdu->num_ant_ports,
+                  pmi_pdu->numLayers);
+      nr_layer_precoder_2x2_simd(symbol_sz, txdataF_precoding, pmi_pdu->weights, subCarrier, re_cnt, out0, out1);
+    }
+    subCarrier += re_cnt;
+    rb += rb_step;
+  } // RB loop: while(rb < rb_size)
+}
+
+
+#if defined(NR_PDSCH_2X4_FASTPATH) && defined(__aarch64__) && !defined(__ARM_FEATURE_QRDMX)
+/* Does the rank-2 4-port codebook entry have the cross-polar butterfly structure
+ *   W[0][p+2] = +phi*W[0][p]   and   W[1][p+2] = -phi*W[1][p],   phi in {1,-1,j,-j} ?
+ * The generated weights are each rounded to int16 independently, so compare with a small
+ * tolerance. Returns false if it does not hold, in which case the caller must use the
+ * generic per-port kernel - the fast path is an optimisation, never a requirement. */
+static inline bool nr_prec2x4_classify(const nfapi_nr_pm_pdu_t *pm, int p, bool *phi_swap, bool *phi_neg)
+{
+  const int TOL = 2; /* LSB; independent rounding of the two entries costs about 1 */
+  const c16_t a0 = pm->weights[0][p], a2 = pm->weights[0][p + 2];
+  const c16_t b0 = pm->weights[1][p], b2 = pm->weights[1][p + 2];
+  /* candidates: phi = +1, -1, +j, -j, expressed as (swap, neg) */
+  static const bool cand_swap[4] = {false, false, true, true};
+  static const bool cand_neg[4] = {false, true, false, true};
+  for (int c = 0; c < 4; c++) {
+    /* phi*(r,i): +1 -> (r,i); -1 -> (-r,-i); +j -> (-i,r); -j -> (i,-r) */
+    c16_t pa, pb;
+    if (!cand_swap[c]) {
+      pa = cand_neg[c] ? (c16_t){-a0.r, -a0.i} : a0;
+      pb = cand_neg[c] ? (c16_t){-b0.r, -b0.i} : b0;
+    } else {
+      pa = cand_neg[c] ? (c16_t){a0.i, -a0.r} : (c16_t){-a0.i, a0.r};
+      pb = cand_neg[c] ? (c16_t){b0.i, -b0.r} : (c16_t){-b0.i, b0.r};
+    }
+    /* layer 0 takes +phi, layer 1 takes -phi */
+    if (abs(pa.r - a2.r) <= TOL && abs(pa.i - a2.i) <= TOL && abs(-pb.r - b2.r) <= TOL && abs(-pb.i - b2.i) <= TOL) {
+      *phi_swap = cand_swap[c];
+      *phi_neg = cand_neg[c];
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Can the 2x4 fast path handle this PDU?  The scheduler sets prg_size = rbSize so there is
+   a single PMI for the whole allocation; check it once here rather than discovering a bad
+   one after part of the symbol has already been written. */
+
+static inline bool nr_pdsch_2x4_usable(PHY_VARS_gNB *gNB, const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15)
+{
+  const nfapi_nr_tx_precoding_and_beamforming_t *pb = &rel15->precodingAndBeamforming;
+  /* PMI 0 is the identity: there are no weights to share between the polarisations, so the
+     cross-polar kernel has nothing to win, and it measurably loses -- at 273 PRB / 4 ports it
+     runs at 0.78-0.95x of the generic per-port kernel depending on rank (Xeon 6433N, PMI 0,
+     SCHED_FIFO on an isolated core, median of 9). Decline, and let the generic kernel do the
+     copy it already does well. nr-softmodem --phy-test leaves target_dl_pmi at 0 unless -p is
+     given, so this is the shape the phytest CI actually runs. */
+  if (pb->prg_size == 0)
+    return false;
+  const int pmi = pb->prgs_list[0].pm_idx;
+  if (pmi == 0)
+    return false;
+  if (pmi - 1 >= gNB->gNB_config.pmi_list.num_pm_idx)
+    return false;
+  const nfapi_nr_pm_pdu_t *pm = &gNB->gNB_config.pmi_list.pmi_pdu[pmi - 1];
+  if (pmi != pm->pm_idx || pm->num_ant_ports != 4 || pm->numLayers != 2)
+    return false;
+  /* every RB of the allocation uses this one PMI, so one classification per pair suffices */
+  bool swap, neg;
+  return nr_prec2x4_classify(pm, 0, &swap, &neg) && nr_prec2x4_classify(pm, 1, &swap, &neg);
+}
+
+/* Fast path of do_txdataF() for 2 layers onto 4 antenna ports: fills the port pair
+   (p, p+2) in one pass. See nr_layer_precoder_2x4_simd(). */
+static inline bool do_txdataF_2x4(c16_t **txdataF,
+                                  int symbol_sz,
+                                  c16_t txdataF_precoding[][symbol_sz],
+                                  PHY_VARS_gNB *gNB,
+                                  const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15,
+                                  const uint16_t *ant_to_map,
+                                  int rb_start,
+                                  int rb_size,
+                                  int txdataF_offset_per_symbol)
+{
+  int rb = 0;
+  uint16_t subCarrier = get_block_start_sc(rb_start, rel15->BWPStart, symbol_sz);
+  const nfapi_nr_tx_precoding_and_beamforming_t *pb = &rel15->precodingAndBeamforming;
+  while (rb < rb_size) {
+    const int pmi = (pb->prg_size > 0) ? (pb->prgs_list[(int)rb / pb->prg_size].pm_idx) : 0;
+    const int pmi2 = (rb < (rb_size - 1) && pb->prg_size > 0) ? (pb->prgs_list[(int)(rb + 1) / pb->prg_size].pm_idx) : -1;
+    const int pmi3 = (rb < (rb_size - 2) && pb->prg_size > 0) ? (pb->prgs_list[(int)(rb + 2) / pb->prg_size].pm_idx) : -1;
+    const int pmi4 = (rb < (rb_size - 3) && pb->prg_size > 0) ? (pb->prgs_list[(int)(rb + 3) / pb->prg_size].pm_idx) : -1;
+    int rb_step0 = pmi == pmi2 ? 2 : 1;
+    const int rb_step = rb_step0 == 2 && pmi3 == pmi && pmi4 == pmi ? 4 : rb_step0;
+    const int re_cnt = NR_NB_SC_PER_RB * rb_step;
+    if (pmi == 0) { // unitary precoding: port i carries layer i, the others are silent
+      for (int a = 0; a < 4; a++) {
+        c16_t *dst = &txdataF[ant_to_map[a]][txdataF_offset_per_symbol + subCarrier];
+        if (a < rel15->nrOfLayers)
+          memcpy(dst, &txdataF_precoding[a][subCarrier], re_cnt * sizeof(**txdataF));
+        else
+          memset(dst, 0, re_cnt * sizeof(**txdataF));
+      }
+    } else {
+      nfapi_nr_pm_pdu_t *pmi_pdu = &gNB->gNB_config.pmi_list.pmi_pdu[pmi - 1];
+      if (pmi != pmi_pdu->pm_idx || pmi_pdu->num_ant_ports != 4 || pmi_pdu->numLayers != 2)
+        return false;
+      for (int p = 0; p < 2; p++) {
+        bool phi_swap, phi_neg;
+        if (!nr_prec2x4_classify(pmi_pdu, p, &phi_swap, &phi_neg))
+          return false; /* codebook is not of the expected form: caller falls back */
+        nr_layer_precoder_2x4_simd(symbol_sz,
+                                   txdataF_precoding,
+                                   pmi_pdu->weights,
+                                   p,
+                                   phi_swap,
+                                   phi_neg,
+                                   subCarrier,
+                                   re_cnt,
+                                   &txdataF[ant_to_map[p]][txdataF_offset_per_symbol],
+                                   &txdataF[ant_to_map[p + 2]][txdataF_offset_per_symbol]);
+      }
+    }
+    subCarrier += re_cnt;
+    rb += rb_step;
+  }
+  return true;
+}
+#endif // NR_PDSCH_2X4_FASTPATH && __aarch64__ && !__ARM_FEATURE_QRDMX
+
+#ifdef NR_PDSCH_2X4_FASTPATH
+/* Rank 3-4 generalisation of nr_prec2x4_classify(): for port pair (p, p+2) find the
+   per-layer co-phasing phi_l in {+-1,+-j} with W[l][p+2] = phi_l . W[l][p].  Fills
+   phi_swap[l]/phi_neg[l] for every layer; returns false (caller falls back to the generic
+   kernel) if any layer does not fit the cross-polar form. */
+static inline bool nr_precNx4_classify(const nfapi_nr_pm_pdu_t *pm,
+                                       int p,
+                                       int n_layers,
+                                       bool phi_swap[NR_MAX_NB_LAYERS],
+                                       bool phi_neg[NR_MAX_NB_LAYERS])
+{
+  const int TOL = 2; /* LSB; independent rounding of the two entries costs about 1 */
+  static const bool cand_swap[4] = {false, false, true, true};
+  static const bool cand_neg[4] = {false, true, false, true};
+  for (int l = 0; l < n_layers; l++) {
+    const c16_t a0 = pm->weights[l][p], a2 = pm->weights[l][p + 2];
+    bool found = false;
+    for (int c = 0; c < 4 && !found; c++) {
+      /* phi*(r,i): +1->(r,i) -1->(-r,-i) +j->(-i,r) -j->(i,-r) */
+      c16_t pa;
+      if (!cand_swap[c])
+        pa = cand_neg[c] ? (c16_t){-a0.r, -a0.i} : a0;
+      else
+        pa = cand_neg[c] ? (c16_t){a0.i, -a0.r} : (c16_t){-a0.i, a0.r};
+      if (abs(pa.r - a2.r) <= TOL && abs(pa.i - a2.i) <= TOL) {
+        phi_swap[l] = cand_swap[c];
+        phi_neg[l] = cand_neg[c];
+        found = true;
+      }
+    }
+    if (!found)
+      return false;
+  }
+  return true;
+}
+
+/* Can the Nx4 fast path handle this PDU? Single PMI for the whole allocation
+   (prg_size = rbSize), r layers onto 4 ports, every port pair cross-polar. */
+static inline bool nr_pdsch_Nx4_usable(PHY_VARS_gNB *gNB, const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15)
+{
+  const nfapi_nr_tx_precoding_and_beamforming_t *pb = &rel15->precodingAndBeamforming;
+  /* PMI 0 is the identity: there are no weights to share between the polarisations, so the
+     cross-polar kernel has nothing to win, and it measurably loses -- at 273 PRB / 4 ports it
+     runs at 0.78-0.95x of the generic per-port kernel depending on rank (Xeon 6433N, PMI 0,
+     SCHED_FIFO on an isolated core, median of 9). Decline, and let the generic kernel do the
+     copy it already does well. nr-softmodem --phy-test leaves target_dl_pmi at 0 unless -p is
+     given, so this is the shape the phytest CI actually runs. */
+  if (pb->prg_size == 0)
+    return false;
+  const int pmi = pb->prgs_list[0].pm_idx;
+  if (pmi == 0)
+    return false;
+  if (pmi - 1 >= gNB->gNB_config.pmi_list.num_pm_idx)
+    return false;
+  const nfapi_nr_pm_pdu_t *pm = &gNB->gNB_config.pmi_list.pmi_pdu[pmi - 1];
+  if (pmi != pm->pm_idx || pm->num_ant_ports != 4 || pm->numLayers != rel15->nrOfLayers)
+    return false;
+  bool sw[NR_MAX_NB_LAYERS], ng[NR_MAX_NB_LAYERS];
+  return nr_precNx4_classify(pm, 0, rel15->nrOfLayers, sw, ng) && nr_precNx4_classify(pm, 1, rel15->nrOfLayers, sw, ng);
+}
+
+/* Fast path of do_txdataF() for r layers (2..4) onto 4 antenna ports: fills each port
+   pair (p, p+2) in one pass via nr_layer_precoder_Nx4_simd(), sharing the r layer MACs.
+
+   Unlike do_txdataF(), which walks the allocation in runs of at most 4 RBs, this covers
+   each maximal run of constant PMI in ONE call. The kernel has a real prologue -- classify
+   phi per layer, splat the weights, group the layers -- so calling it 68 times per symbol
+   for a single-PMI 273 RB allocation costs more than the MACs it saves; one call per run
+   amortises it away and gives the SIMD loop a long, well-pipelined run. */
+static inline bool do_txdataF_Nx4(c16_t **txdataF,
+                                  int symbol_sz,
+                                  c16_t txdataF_precoding[][symbol_sz],
+                                  PHY_VARS_gNB *gNB,
+                                  const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15,
+                                  const uint16_t *ant_to_map,
+                                  int rb_start,
+                                  int rb_size,
+                                  int txdataF_offset_per_symbol)
+{
+  const int r = rel15->nrOfLayers;
+  int rb = 0;
+  uint32_t subCarrier = get_block_start_sc(rb_start, rel15->BWPStart, symbol_sz);
+  const nfapi_nr_tx_precoding_and_beamforming_t *pb = &rel15->precodingAndBeamforming;
+  while (rb < rb_size) {
+    const int pmi = (pb->prg_size > 0) ? (pb->prgs_list[(int)rb / pb->prg_size].pm_idx) : 0;
+    /* maximal run of RBs sharing this PMI */
+    int rb_step = 1;
+    if (pb->prg_size > 0) {
+      while (rb + rb_step < rb_size && pb->prgs_list[(int)(rb + rb_step) / pb->prg_size].pm_idx == pmi)
+        rb_step++;
+    } else {
+      rb_step = rb_size - rb;
+    }
+    const int re_cnt = NR_NB_SC_PER_RB * rb_step;
+    if (pmi == 0) {
+      for (int a = 0; a < 4; a++) {
+        c16_t *dst = &txdataF[ant_to_map[a]][txdataF_offset_per_symbol + subCarrier];
+        if (a < r)
+          memcpy(dst, &txdataF_precoding[a][subCarrier], re_cnt * sizeof(**txdataF));
+        else
+          memset(dst, 0, re_cnt * sizeof(**txdataF));
+      }
+    } else {
+      nfapi_nr_pm_pdu_t *pmi_pdu = &gNB->gNB_config.pmi_list.pmi_pdu[pmi - 1];
+      if (pmi != pmi_pdu->pm_idx || pmi_pdu->num_ant_ports != 4 || pmi_pdu->numLayers != r)
+        return false;
+      for (int p = 0; p < 2; p++) {
+        bool phi_swap[NR_MAX_NB_LAYERS], phi_neg[NR_MAX_NB_LAYERS];
+        if (!nr_precNx4_classify(pmi_pdu, p, r, phi_swap, phi_neg))
+          return false;
+        nr_layer_precoder_Nx4_simd(r,
+                                   symbol_sz,
+                                   txdataF_precoding,
+                                   pmi_pdu->weights,
+                                   p,
+                                   phi_swap,
+                                   phi_neg,
+                                   subCarrier,
+                                   re_cnt,
+                                   &txdataF[ant_to_map[p]][txdataF_offset_per_symbol],
+                                   &txdataF[ant_to_map[p + 2]][txdataF_offset_per_symbol]);
+      }
+    }
+    subCarrier += re_cnt;
+    rb += rb_step;
+  }
+  return true;
+}
+#endif // NR_PDSCH_2X4_FASTPATH
 
 typedef struct pdschSymbolProc_s {
   PHY_VARS_gNB *gNB;
@@ -607,6 +938,7 @@ static void nr_pdsch_symbol_processing(void *arg)
   const int symbol_sz = frame_parms->ofdm_symbol_size;
 
   c16_t **txdataF = gNB->common_vars.txdataF;
+  const int symb_offset = (slot % frame_parms->slots_per_subframe) * frame_parms->symbols_per_slot;
 
   for (int l_symbol = rdata->startSymbol; l_symbol < rdata->startSymbol + rdata->numSymbols; l_symbol++) {
     start_meas(&rdata->dlsch_resource_mapping_stats);
@@ -660,10 +992,125 @@ static void nr_pdsch_symbol_processing(void *arg)
     stop_meas(&rdata->dlsch_resource_mapping_stats);
 
     start_meas(&rdata->dlsch_precoding_stats);
+    /* The dispatch below is a chain of mutually exclusive branches spliced together with
+       #ifdef, and the `else` before the generic loop is unbraced because the chain needs
+       it that way. That makes it possible for a statement inserted in the wrong place to
+       capture the `else` and leave the generic kernel running IN ADDITION to a fast path:
+       the output is still correct, because both kernels compute the same values, so no
+       functional test notices -- only the cost doubles. Count the branches and require
+       exactly one, which catches that as well as the opposite error of none running. */
+    int precoder_paths = 0;
     const size_t txdataF_offset_per_symbol = l_symbol * symbol_sz;
     const uint16_t num_log_ports =
         rel15->param_v4.numberCodewords ? rel15->param_v4.spatialStreamsCw[0].numSpatialStreamIndices : 0;
+    // 2 ports / 2 layers: precode both antennas in one pass (radix-2 butterfly),
+    // on targets where it is a win (see NR_PDSCH_2X2_FASTPATH). Otherwise, and
+    // for 4-port/2-layer (num_log_ports==4), fall through to the generic path.
+    if (NR_PDSCH_2X2_FASTPATH && rel15->nrOfLayers == 2 && num_log_ports == 2) {
+      precoder_paths++;
+      const int ant0 = rdata->ant_to_map[0];
+      const int ant1 = rdata->ant_to_map[1];
+      int pos = 0;
+      int block_start, block_end;
+      while (find_next_rb_block(freq_alloc->bitmap, rel15->BWPSize, &pos, &block_start, &block_end)) {
+        do_txdataF_2x2(txdataF,
+                       symbol_sz,
+                       txdataF_precoding,
+                       gNB,
+                       rel15,
+                       ant0,
+                       ant1,
+                       block_start,
+                       block_end - block_start + 1,
+                       txdataF_offset_per_symbol);
+
+        if (gNB->phase_comp) {
+          const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
+          const int nsc = (block_end - block_start + 1) * NR_NB_SC_PER_RB;
+          const c16_t rot = frame_parms->symbol_rotation[0][symb_offset + l_symbol];
+          c16_t *psc0 = &txdataF[ant0][txdataF_offset_per_symbol + start_sc];
+          c16_t *psc1 = &txdataF[ant1][txdataF_offset_per_symbol + start_sc];
+          rotate_cpx_vector(psc0, rot, psc0, nsc, 15);
+          rotate_cpx_vector(psc1, rot, psc1, nsc, 15);
+        }
+      }
+    } else
+#endif // NR_PDSCH_2X2_FASTPATH
+#if defined(NR_PDSCH_2X4_FASTPATH) && defined(__aarch64__) && !defined(__ARM_FEATURE_QRDMX)
+    /* 2 layers onto 4 ports, ARMv8.0 only: a rank-2 specialisation of the path below,
+     * which saves the phi bucketing.  Whether that is worth a separate kernel depends on
+     * the core, so it is dispatched only where it measures faster than the general one --
+     * rank 2, 273 PRB, 4 ports, median of 3:
+     *
+     *            generic   2x4 specialisation   general Nx4
+     *   A72       842.91         582.29            596.16    -> keep the specialisation
+     *   X925      260.87         184.49            174.69    -> use the general kernel
+     *
+     * On x86 rank 2 goes through the general kernel too.
+     * Halves the complex MACs by sharing them between the two
+     * polarisations.  Decided once per symbol, never partway through: the scheduler sets
+     * prg_size = rbSize, so the whole allocation carries a single PMI, and if that PMI is
+     * not of the expected cross-polar form we simply use the generic kernel below. */
+    if (rel15->nrOfLayers == 2 && num_log_ports == 4 && nr_pdsch_2x4_usable(gNB, rel15)) {
+      precoder_paths++;
+      int pos = 0;
+      int block_start, block_end;
+      while (find_next_rb_block(freq_alloc->bitmap, rel15->BWPSize, &pos, &block_start, &block_end)) {
+        bool ok = do_txdataF_2x4(txdataF,
+                                 symbol_sz,
+                                 txdataF_precoding,
+                                 gNB,
+                                 rel15,
+                                 rdata->ant_to_map,
+                                 block_start,
+                                 block_end - block_start + 1,
+                                 txdataF_offset_per_symbol);
+        DevAssert(ok); /* nr_pdsch_2x4_usable() already vetted the PMI */
+        if (gNB->phase_comp) {
+          const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
+          const int nsc = (block_end - block_start + 1) * NR_NB_SC_PER_RB;
+          const c16_t rot = frame_parms->symbol_rotation[0][symb_offset + l_symbol];
+          for (int a = 0; a < 4; a++) {
+            c16_t *psc = &txdataF[rdata->ant_to_map[a]][txdataF_offset_per_symbol + start_sc];
+            rotate_cpx_vector(psc, rot, psc, nsc, 15);
+          }
+        }
+      }
+    } else
+#endif // NR_PDSCH_2X4_FASTPATH && __aarch64__ && !__ARM_FEATURE_QRDMX
+#ifdef NR_PDSCH_2X4_FASTPATH
+    /* 2-4 layers onto 4 ports: the same cross-polar sharing, for rank r -- 2r MACs per
+     * port pair instead of 4r. Decided once per symbol; if the single PMI is not
+     * cross-polar the generic kernel below is used. On aarch64 rank 2 is taken by the
+     * specialisation above, so only 3 and 4 reach here. */
+    if (rel15->nrOfLayers >= 2 && rel15->nrOfLayers <= 4 && num_log_ports == 4 && nr_pdsch_Nx4_usable(gNB, rel15)) {
+      precoder_paths++;
+      int pos = 0;
+      int block_start, block_end;
+      while (find_next_rb_block(freq_alloc->bitmap, rel15->BWPSize, &pos, &block_start, &block_end)) {
+        bool ok = do_txdataF_Nx4(txdataF, symbol_sz, txdataF_precoding, gNB, rel15, rdata->ant_to_map,
+                                 block_start, block_end - block_start + 1, txdataF_offset_per_symbol);
+        DevAssert(ok);
+        if (gNB->phase_comp) {
+          const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
+          const int nsc = (block_end - block_start + 1) * NR_NB_SC_PER_RB;
+          const c16_t rot = frame_parms->symbol_rotation[0][symb_offset + l_symbol];
+          for (int a = 0; a < 4; a++) {
+            c16_t *psc = &txdataF[rdata->ant_to_map[a]][txdataF_offset_per_symbol + start_sc];
+            rotate_cpx_vector(psc, rot, psc, nsc, 15);
+          }
+        }
+      }
+    } else
+#endif // NR_PDSCH_2X4_FASTPATH
+    /* generic per-antenna path; mutually exclusive with the fast paths above, so a
+       given RE is rotated exactly once either way */
     for (int ant = 0; ant < num_log_ports; ant++) {
+      /* inside the loop body: the `else` above is unbraced (the #ifdef chain needs it that
+         way), so a statement placed between it and the `for` would capture the `else` and
+         let this loop run unconditionally. Count on the first antenna only. */
+      if (ant == 0)
+        precoder_paths++;
       int pos = 0;
       int block_start, block_end;
       while (find_next_rb_block(freq_alloc->bitmap, rel15->BWPSize, &pos, &block_start, &block_end)) {
@@ -677,20 +1124,84 @@ static void nr_pdsch_symbol_processing(void *arg)
                    block_end - block_start + 1,
                    txdataF_offset_per_symbol);
 
+        if (gNB->phase_comp) {
+          const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
+          c16_t *pdsch_sc = &txdataF[rdata->ant_to_map[ant]][txdataF_offset_per_symbol + start_sc];
+          const c16_t rot = frame_parms->symbol_rotation[0][symb_offset + l_symbol];
+          rotate_cpx_vector(pdsch_sc, rot, pdsch_sc, (block_end - block_start + 1) * NR_NB_SC_PER_RB, 15);
+        }
       }
     }
+    /* exactly one kernel per PDU: never two (the else-capture above) and, whenever there is
+       anything to precode at all, never none. A PDU with no logical ports reaches none of
+       the branches and precodes nothing, which is what it did before this dispatch existed. */
+    DevAssert(precoder_paths == (num_log_ports > 0 ? 1 : 0));
     stop_meas(&rdata->dlsch_precoding_stats);
   }
   // Task running in // completed
   completed_task_ans(rdata->ans);
 }
 
-static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSCH_t *dlsch, int slot)
+/* Minimum chunk size in symbols, so small allocations stay serial. Above it, the
+   number of chunks follows the pool width. */
+#define NR_PDSCH_MOD_MIN_CHUNK_SYMS 2048
+
+/* NR_PDSCH_NO_MODCHUNK=1 forces the serial path (A/B testing); read once at load time. */
+static bool nr_pdsch_no_modchunk;
+static void __attribute__((constructor)) nr_pdsch_read_modchunk_env(void)
+{
+  nr_pdsch_no_modchunk = getenv("NR_PDSCH_NO_MODCHUNK") != NULL;
+}
+
+static inline uint32_t nr_gcd_u32(uint32_t a, uint32_t b)
+{
+  while (b) { uint32_t t = a % b; a = b; b = t; }
+  return a;
+}
+
+/* Parallel scramble + modulate + layer-map over a chunk of the codeword.
+ * The three stages have no cross-element dependency, so chunks are independent.
+ * Chunk boundaries are granule-aligned (see do_one_dlsch()); only the last chunk may be
+ * short, and its rounded-up word count is covered by the slack on scrambled_output. */
+typedef struct {
+  const uint32_t *in;      // encoder output
+  const uint32_t *seq;     // gold sequence, from the caller's gold_cache()
+  uint32_t *scrambled;     // shared buffer, this chunk writes [word_off, word_off+n_words)
+  c16_t *tx_base;          // &tx_layers[0][0]
+  int layerSz;
+  uint32_t word_off, n_words, bit_len, sym_off, n_syms;
+  uint16_t Qm;
+  uint8_t n_layers;
+  task_ans_t *ans;
+} pdschModChunk_t;
+
+static void nr_pdsch_scramble_modulate_chunk(void *arg)
+{
+  pdschModChunk_t *d = (pdschModChunk_t *)arg;
+
+  uint32_t *out = d->scrambled + d->word_off;
+  const uint32_t *in = d->in + d->word_off;
+  const uint32_t *seq = d->seq + d->word_off;
+  for (uint32_t i = 0; i < d->n_words; i++)
+    out[i] = in[i] ^ seq[i];
+
+  // tl[l][k] is tx_layers[l][sym_off / n_layers + k]
+  c16_t (*tl)[d->layerSz] = (c16_t (*)[d->layerSz])(d->tx_base + d->sym_off / d->n_layers);
+  // required by the aligned SIMD stores in layer mapping
+  DevAssert(((uintptr_t)tl & 63) == 0);
+  // selects the right strategy for the layer count, so every rank can be chunked
+  const bool ok = nr_modulation_layer_mapping(out, d->bit_len, d->Qm, d->n_layers, d->layerSz, tl);
+  DevAssert(ok);
+
+  completed_task_ans(d->ans);
+}
+
+static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSCH_t *dlsch, int frame, int slot)
 {
   NR_DL_FRAME_PARMS *frame_parms = &gNB->frame_parms;
 
-  time_stats_t *dlsch_scrambling_stats = &gNB->dlsch_scrambling_stats;
   time_stats_t *dlsch_modulation_stats = &gNB->dlsch_modulation_stats;
+  time_stats_t *dlsch_layer_clear_stats = &gNB->dlsch_layer_clear_stats;
   freq_alloc_bitmap_t *freq_alloc = &dlsch->freq_alloc;
   const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15 = &dlsch->pdsch_pdu->pdsch_pdu_rel15;
   const int layerSz = frame_parms->N_RB_DL * frame_parms->symbols_per_slot * NR_NB_SC_PER_RB;
@@ -707,10 +1218,8 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
   uint16_t dlPtrsSymPos = 0;
   int n_ptrs = 0;
   if (rel15->pduBitmap & 0x1) {
-    dlPtrsSymPos = get_ptrs_symb_idx(rel15->NrOfSymbols,
-                                     rel15->StartSymbolIndex,
-                                     1 << rel15->PTRSTimeDensity,
-                                     rel15->dlDmrsSymbPos);
+    dlPtrsSymPos =
+        get_ptrs_symb_idx(rel15->NrOfSymbols, rel15->StartSymbolIndex, 1 << rel15->PTRSTimeDensity, rel15->dlDmrsSymbPos);
     n_ptrs = (freq_alloc->num_rbs + rel15->PTRSFreqDensity - 1) / rel15->PTRSFreqDensity;
   }
 
@@ -733,51 +1242,99 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
   if (IS_SOFTMODEM_DLSIM)
     memcpy(dlsch->f, input_ptr, (encoded_length + 7) >> 3);
 
-  c16_t mod_symbs[rel15->NrOfCodewords][encoded_length] __attribute__((aligned(64)));
-  for (int codeWord = 0; codeWord < rel15->NrOfCodewords; codeWord++) {
-    /// scrambling
-    start_meas(dlsch_scrambling_stats);
-    uint32_t scrambled_output[(encoded_length >> 5) + 4]; // modulator acces by 4 bytes in some cases
-    memset(scrambled_output, 0, sizeof(scrambled_output));
-    nr_pdsch_codeword_scrambling(input_ptr, encoded_length, codeWord, rel15->dataScramblingId, rel15->rnti, scrambled_output);
+  int slot_type = nr_slot_select(&gNB->gNB_config, frame, slot);
+  START_MEAS_FULL_SLOT(&gNB->dlsch_pdsch_generation_stats, slot_type, NR_DOWNLINK_SLOT);
 
-#ifdef DEBUG_DLSCH
-    printf("PDSCH scrambling:\n");
-    for (int i = 0; i < encoded_length >> 8; i++) {
-      for (int j = 0; j < 8; j++)
-        printf("0x%08x\t", scrambled_output[(i << 3) + j]);
-      printf("\n");
-    }
-#endif
-
-    stop_meas(dlsch_scrambling_stats);
-    /// Modulation
-    start_meas(dlsch_modulation_stats);
-    nr_modulation(scrambled_output, encoded_length, Qm, (int16_t *)mod_symbs[codeWord]);
-    stop_meas(dlsch_modulation_stats);
-#ifdef DEBUG_DLSCH
-    printf("PDSCH Modulation: Qm %d(%d)\n", Qm, nb_re);
-    for (int i = 0; i < nb_re; i += 8) {
-      for (int j = 0; j < 8; j++) {
-        printf("%d %d\t", mod_symbs[codeWord][i + j].r, mod_symbs[codeWord][i + j].i);
-      }
-      printf("\n");
-    }
-#endif
-  }
-
-  start_meas(&gNB->dlsch_pdsch_generation_stats);
-  /// Resource mapping
-  // Non interleaved VRB to PRB mapping
-
-  AssertFatal(n_dmrs, "n_dmrs can't be 0\n");
-  // make a large enough tail to process all re with SIMD regardless a garbadge filler
-
-  start_meas(&gNB->dlsch_layer_mapping_stats);
   int layerSz2 = (layerSz + 63) & ~63;
   c16_t tx_layers[rel15->nrOfLayers][layerSz2] __attribute__((aligned(64)));
-  memset(tx_layers, 0, sizeof(tx_layers));
-  nr_layer_mapping(rel15->NrOfCodewords, encoded_length, mod_symbs, rel15->nrOfLayers, layerSz2, nb_re, tx_layers);
+  /* Clear only the tail of each layer: the layer mapping writes [0, layer_used) of every
+     layer, which is all the symbol tasks read. */
+  const uint32_t layer_used = (encoded_length / Qm) / rel15->nrOfLayers;
+  START_MEAS_FULL_SLOT(dlsch_layer_clear_stats, slot_type, NR_DOWNLINK_SLOT);
+  if (layer_used < (uint32_t)layerSz2)
+    for (int l = 0; l < rel15->nrOfLayers; l++)
+      memset(&tx_layers[l][layer_used], 0, ((uint32_t)layerSz2 - layer_used) * sizeof(c16_t));
+  STOP_MEAS_FULL_SLOT(dlsch_layer_clear_stats, slot_type, NR_DOWNLINK_SLOT);
+
+  /* A single codeword. TS 38.211 only uses a second one above 4 layers, this PHY is capped
+     at NR_MAX_NB_LAYERS == 4, and the scheduler sets NrOfCodewords = 1 unconditionally --
+     so assert rather than silently dropping codeword 1 if that ever changes. */
+  AssertFatal(rel15->NrOfCodewords == 1,
+              "PDSCH: %d codewords requested, only 1 is supported (at most %d layers)\n",
+              rel15->NrOfCodewords,
+              NR_MAX_NB_LAYERS);
+
+  uint32_t scrambled_output[(encoded_length >> 5) + 4]; // modulator access by 4 bytes in some cases
+  const uint32_t roundedSz = (encoded_length + 31) / 32;
+
+  /* Split scramble+modulate+layer-map over the pool when the allocation is large enough.
+     A chunk boundary must be:
+       - 32-bit aligned (the scrambler XORs whole words);
+       - a whole number of per-layer symbols (unit = Qm * n_layers bits), so each chunk
+         writes a contiguous, disjoint slice of every layer;
+       - 64-byte aligned within a layer, for the aligned SIMD stores in layer mapping:
+         a multiple of 16 * unit gives a per-layer offset that is a multiple of 16 c16_t.
+     lcm(32, 16 * unit) satisfies all three. */
+  uint32_t nb_chunks = 1;
+  const uint32_t unit = (uint32_t)Qm * rel15->nrOfLayers;
+  const uint32_t align_unit = 16u * unit; // 16 c16_t = 64 B per layer
+  const uint32_t granule_bits = (32u / nr_gcd_u32(32u, align_unit)) * align_unit;
+  const uint32_t granules_total = (encoded_length + granule_bits - 1) / granule_bits;
+  if (gNB->num_pdsch_symbols_per_thread > 0 && !nr_pdsch_no_modchunk) {
+    /* one chunk per worker plus one for the caller, which runs the last inline */
+    const uint32_t by_pool = (uint32_t)gNB->threadPool.len_thr + 1;
+    const uint32_t by_size = (encoded_length / Qm) / NR_PDSCH_MOD_MIN_CHUNK_SYMS;
+    nb_chunks = by_pool < by_size ? by_pool : by_size;
+    if (nb_chunks > granules_total)
+      nb_chunks = granules_total;
+    if (nb_chunks < 1)
+      nb_chunks = 1;
+  }
+
+  START_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT);
+  if (nb_chunks > 1) {
+    /* only the trailing slack the modulator may over-read: the chunks tile [0, roundedSz) */
+    memset(scrambled_output + roundedSz, 0, (sizeof(scrambled_output) / 4 - roundedSz) * 4);
+    // gold_cache() is thread-local: fetch the sequence once here and share it
+    const uint32_t *seq = gold_cache((rel15->rnti << 15) + (0 << 14) + rel15->dataScramblingId, roundedSz);
+    pdschModChunk_t cd[nb_chunks];
+    task_ans_t mans;
+    init_task_ans(&mans, nb_chunks);
+    for (uint32_t c = 0; c < nb_chunks; c++) {
+      const uint32_t b0 = ((granules_total * c) / nb_chunks) * granule_bits;
+      uint32_t b1 = ((granules_total * (c + 1)) / nb_chunks) * granule_bits;
+      if (b1 > encoded_length || c == nb_chunks - 1)
+        b1 = encoded_length;
+      cd[c] = (pdschModChunk_t){.in = (const uint32_t *)input_ptr,
+                                .seq = seq,
+                                .scrambled = scrambled_output,
+                                .tx_base = &tx_layers[0][0],
+                                .layerSz = layerSz2,
+                                .word_off = b0 / 32,
+                                .n_words = ((b1 + 31) / 32) - (b0 / 32),
+                                .bit_len = b1 - b0,
+                                .sym_off = b0 / Qm,
+                                .n_syms = (b1 - b0) / Qm,
+                                .Qm = Qm,
+                                .n_layers = rel15->nrOfLayers,
+                                .ans = &mans};
+      if (c < nb_chunks - 1) {
+        task_t t = {.func = &nr_pdsch_scramble_modulate_chunk, .args = &cd[c]};
+        pushTpool(&gNB->threadPool, t);
+      } else {
+        nr_pdsch_scramble_modulate_chunk(&cd[c]); // last one inline, like the symbol tasks
+      }
+    }
+    join_task_ans(&mans);
+  } else {
+    memset(scrambled_output, 0, sizeof(scrambled_output));
+    nr_pdsch_codeword_scrambling(input_ptr, encoded_length, 0 /* q: the only codeword */,
+                                 rel15->dataScramblingId, rel15->rnti, scrambled_output);
+    const bool mapped_ok =
+        nr_modulation_layer_mapping(scrambled_output, encoded_length, Qm, rel15->nrOfLayers, layerSz2, tx_layers);
+    AssertFatal(mapped_ok, "Unsupported modulation/layer mapping for Qm %d, %d layers\n", Qm, rel15->nrOfLayers);
+  }
+  STOP_MEAS_FULL_SLOT(dlsch_modulation_stats, slot_type, NR_DOWNLINK_SLOT);
 
   /// Layer Precoding and Antenna port mapping
   // tx_layers 1-8 are mapped on antenna ports 1000-1007
@@ -807,7 +1364,6 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
                           gNB->common_vars.num_beams_period,
                           gNB->common_vars.beam_id);
   }
-  stop_meas(&gNB->dlsch_layer_mapping_stats);
 
   // spawn symbol threads
 
@@ -850,7 +1406,7 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
     for (int s = l_symbol; s < l_symbol + rdata->numSymbols; s++) {
       rdata->re_beginning_of_symbol[s] = re_beginning_of_symbol;
       re_beginning_of_symbol += freq_alloc->num_rbs * NR_NB_SC_PER_RB;
-      if (n_ptrs > 0 && is_ptrs_symbol(s, dlPtrsSymPos)) {
+      if (n_ptrs > 0 && IS_BIT_SET(dlPtrsSymPos, s)) {
         re_beginning_of_symbol -= n_ptrs;
       } else if (rel15->dlDmrsSymbPos & (1 << s)) {
         re_beginning_of_symbol -= n_dmrs;
@@ -862,7 +1418,7 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
       rdata->tx_layers[l] = tx_layers[l];
     if (l_symbol < rel15->StartSymbolIndex + rel15->NrOfSymbols - num_pdsch_symbols_per_task) {
       task_t t = {.func = &nr_pdsch_symbol_processing, .args = rdata};
-      pushTpool_tag(NR_TPOOL_TX(gNB), t, "dl-other");
+      pushTpool(&gNB->threadPool, t);
     } else {
       nr_pdsch_symbol_processing(rdata);
     }
@@ -872,7 +1428,7 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
     merge_meas(&gNB->dlsch_resource_mapping_stats, &arr[i].dlsch_resource_mapping_stats);
     merge_meas(&gNB->dlsch_precoding_stats, &arr[i].dlsch_precoding_stats);
   }
-  stop_meas(&gNB->dlsch_pdsch_generation_stats);
+  STOP_MEAS_FULL_SLOT(&gNB->dlsch_pdsch_generation_stats, slot_type, NR_DOWNLINK_SLOT);
   /* output and its parts for each dlsch should be aligned on 64 bytes (or 8 * 64 bits)
    * should remain a multiple of 8 * 64 with enough offset to fit each dlsch
    */
@@ -883,15 +1439,6 @@ static int do_one_dlsch(unsigned char *input_ptr, PHY_VARS_gNB *gNB, NR_gNB_DLSC
 void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_array, int frame, int slot)
 {
   time_stats_t *dlsch_encoding_stats = &gNB->dlsch_encoding_stats;
-  time_stats_t *tinput = &gNB->tinput;
-  time_stats_t *tinput_memcpy = &gNB->tinput_memcpy;
-  time_stats_t *tprep = &gNB->tprep;
-  time_stats_t *tparity = &gNB->tparity;
-  time_stats_t *toutput = &gNB->toutput;
-  time_stats_t *tconcat = &gNB->tconcat;
-  time_stats_t *dlsch_rate_matching_stats = &gNB->dlsch_rate_matching_stats;
-  time_stats_t *dlsch_interleaving_stats = &gNB->dlsch_interleaving_stats;
-  time_stats_t *dlsch_segmentation_stats = &gNB->dlsch_segmentation_stats;
 
   size_t size_output = 0;
 
@@ -920,10 +1467,8 @@ void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_arr
     int n_ptrs = 0;
     uint32_t ptrsSymbPerSlot = 0;
     if (rel15->pduBitmap & 0x1) {
-      dlPtrsSymPos = get_ptrs_symb_idx(rel15->NrOfSymbols,
-                                       rel15->StartSymbolIndex,
-                                       1 << rel15->PTRSTimeDensity,
-                                       rel15->dlDmrsSymbPos);
+      dlPtrsSymPos =
+          get_ptrs_symb_idx(rel15->NrOfSymbols, rel15->StartSymbolIndex, 1 << rel15->PTRSTimeDensity, rel15->dlDmrsSymbPos);
       n_ptrs = (dlsch->freq_alloc.num_rbs + rel15->PTRSFreqDensity - 1) / rel15->PTRSFreqDensity;
       ptrsSymbPerSlot = get_ptrs_symbols_in_slot(dlPtrsSymPos, rel15->StartSymbolIndex, rel15->NrOfSymbols);
     }
@@ -942,29 +1487,22 @@ void nr_generate_pdsch(PHY_VARS_gNB *gNB, int n_dlsch, NR_gNB_DLSCH_t *dlsch_arr
   unsigned char output[size_output >> 3] __attribute__((aligned(64)));
   bzero(output, sizeof(output));
 
-  start_meas(dlsch_encoding_stats);
+  int slot_type = nr_slot_select(&gNB->gNB_config, frame, slot);
+  START_MEAS_FULL_SLOT(dlsch_encoding_stats, slot_type, NR_DOWNLINK_SLOT);
   if (nr_dlsch_encoding(gNB,
                         n_dlsch,
                         dlsch_array,
                         frame,
                         slot,
-                        output,
-                        tinput,
-                        tinput_memcpy,
-                        tprep,
-                        tparity,
-                        toutput,
-                        tconcat,
-                        dlsch_rate_matching_stats,
-                        dlsch_interleaving_stats,
-                        dlsch_segmentation_stats)
+                        output)
       == -1) {
     return;
   }
-  stop_meas(dlsch_encoding_stats);
+  STOP_MEAS_FULL_SLOT(dlsch_encoding_stats, slot_type, NR_DOWNLINK_SLOT);
+
   unsigned char *output_ptr = output;
   for (int i = 0; i < n_dlsch; i++) {
-    output_ptr += do_one_dlsch(output_ptr, gNB, &dlsch_array[i], slot);
+    output_ptr += do_one_dlsch(output_ptr, gNB, &dlsch_array[i], frame, slot);
   }
 }
 

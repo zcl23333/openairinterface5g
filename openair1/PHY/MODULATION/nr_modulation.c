@@ -242,6 +242,16 @@ static inline uint64_t get_packed_bits(const uint8_t *in_bytes, uint32_t length,
   return (packed >> bit_shift) & ((UINT64_C(1) << width) - 1);
 }
 
+#if defined(__riscv) && defined(__riscv_vector)
+// bits 0, 2, 4, 6 of each 16-bit element (a 256QAM symbol byte) compacted into a 4-bit index
+static inline vuint16m1_t qam256_even_bits(vuint16m1_t x, size_t vl)
+{
+  vuint16m1_t e = __riscv_vand_vx_u16m1(x, 0x55, vl);
+  e = __riscv_vand_vx_u16m1(__riscv_vor_vv_u16m1(e, __riscv_vsrl_vx_u16m1(e, 1, vl), vl), 0x33, vl);
+  return __riscv_vand_vx_u16m1(__riscv_vor_vv_u16m1(e, __riscv_vsrl_vx_u16m1(e, 2, vl), vl), 0x0f, vl);
+}
+#endif
+
 bool nr_modulation_layer_mapping(const uint32_t *in,
                                  uint32_t length,
                                  uint16_t mod_order,
@@ -265,6 +275,64 @@ bool nr_modulation_layer_mapping(const uint32_t *in,
   // buffer stays in cache, so the scalar per-symbol modulation (which costs one
   // bit-extract + table lookup per symbol, i.e. scales with symbol count and
   // hurts most at low modulation orders) loses to SIMD modulation.
+#if defined(__riscv) && defined(__riscv_vector)
+  // 256QAM, 1, 2 or 4 layers: symbol k is byte k, so layer l takes byte l of each 8-, 16- or 32-bit word, modulated and
+  // mapped in one pass. The table lookup differs per core (2 layers, 273 PRB, against 115 us on the X100 and 325 us
+  // on the A100 for the scalar table loop and deinterleave):
+  // - VLEN 256 (X100): indexed loads from nr_256qam_mod_table, 85 us.
+  // - VLEN 1024 (A100), where indexed loads are very slow (779 us): TS 38.211 §5.1.5 makes I depend only on bits
+  //   0, 2, 4, 6 of the byte and Q on bits 1, 3, 5, 7, through the same 16 levels, so compact them into 4-bit indices
+  //   and vrgather from those levels held in a register, 144 us.
+  if (mod_order == 8 && n_layers != 3 && __riscv_vlenb() <= 32) {
+    const uint32_t n = n_symbs / n_layers;
+    for (size_t j = 0, vl; j < n; j += vl) {
+      vl = __riscv_vsetvl_e32m2(n - j);
+      vuint32m2_t w;
+      if (n_layers == 1)
+        w = __riscv_vzext_vf4_u32m2(__riscv_vle8_v_u8mf2((const uint8_t *)in + j, vl), vl);
+      else if (n_layers == 2)
+        w = __riscv_vzext_vf2_u32m2(__riscv_vle16_v_u16m1((const uint16_t *)in + j, vl), vl);
+      else
+        w = __riscv_vle32_v_u32m2(in + j, vl);
+      for (int l = 0; l < n_layers; l++) {
+        const vuint32m2_t idx = __riscv_vsll_vx_u32m2(__riscv_vand_vx_u32m2(__riscv_vsrl_vx_u32m2(w, 8 * l, vl), 0xff, vl), 2, vl);
+        __riscv_vse32_v_i32m2((int32_t *)tx_layers[l] + j, __riscv_vluxei32_v_i32m2(nr_256qam_mod_table, idx, vl), vl);
+      }
+    }
+    return true;
+  }
+  if (mod_order == 8 && n_layers != 3 && __riscv_vsetvlmax_e16m1() >= 16) { // the 16 levels fit one register
+    int16_t lvl[16];
+    for (int k = 0; k < 16; k++)
+      lvl[k] = ((const c16_t *)nr_256qam_mod_table)[(k & 1) | (k & 2) << 1 | (k & 4) << 2 | (k & 8) << 3].r;
+    const vint16m1_t lv = __riscv_vle16_v_i16m1(lvl, 16);
+    const uint32_t n = n_symbs / n_layers;
+    for (size_t j = 0, vl; j < n; j += vl) {
+      vl = __riscv_vsetvl_e16m1(n - j);
+      vuint16m1_t v;
+      vuint32m2_t w4;
+      if (n_layers == 4)
+        w4 = __riscv_vle32_v_u32m2(in + j, vl);
+      else if (n_layers == 2)
+        v = __riscv_vle16_v_u16m1((const uint16_t *)in + j, vl);
+      else
+        v = __riscv_vzext_vf2_u16m1(__riscv_vle8_v_u8mf2((const uint8_t *)in + j, vl), vl);
+      for (int l = 0; l < n_layers; l++) {
+        vuint16m1_t sym = n_layers == 1   ? v
+                          : n_layers == 2 ? (l ? __riscv_vsrl_vx_u16m1(v, 8, vl) : __riscv_vand_vx_u16m1(v, 0xff, vl))
+                                          : __riscv_vand_vx_u16m1(__riscv_vnsrl_wx_u16m1(w4, 8 * l, vl), 0xff, vl);
+        const vuint16m1_t re = __riscv_vreinterpret_v_i16m1_u16m1(__riscv_vrgather_vv_i16m1(lv, qam256_even_bits(sym, vl), vl));
+        const vuint16m1_t im = __riscv_vreinterpret_v_i16m1_u16m1(
+            __riscv_vrgather_vv_i16m1(lv, qam256_even_bits(__riscv_vsrl_vx_u16m1(sym, 1, vl), vl), vl));
+        const vuint32m2_t c = __riscv_vor_vv_u32m2(__riscv_vzext_vf2_u32m2(re, vl),
+                                                   __riscv_vsll_vx_u32m2(__riscv_vzext_vf2_u32m2(im, vl), 16, vl),
+                                                   vl);
+        __riscv_vse32_v_u32m2((uint32_t *)tx_layers[l] + j, c, vl);
+      }
+    }
+    return true;
+  }
+#endif
   if (n_layers == 1) {
     nr_modulation(in, length, mod_order, (int16_t *)tx_layers[0]);
     return true;
@@ -1300,6 +1368,81 @@ void nr_layer_precoder_Nx4_simd(const int n_layers,
   }
 #undef NX4_RUN
 #undef NX4_LAYER
+#elif defined(__riscv) && defined(__riscv_vector)
+  /* The x86 algebra in split form: same phi bucketing, same accumulation order and the same
+     cmac0_prec*() rounding, so the output is bit-identical to the x86 kernels.  As in
+     nr_layer_precoder_simd(), VLEN 256 (X100) keeps vlseg2/vsseg2 and VLEN > 256 (A100, where
+     segment accesses are element-serial) moves c16_t as e32 elements. */
+  int16_t w_r[NR_MAX_NB_LAYERS], w_i[NR_MAX_NB_LAYERS];
+  const c16_t *src[NR_MAX_NB_LAYERS];
+  int grp[4]; /* exclusive end of each phi group, in the order +1, -1, +j, -j */
+  int n = 0;
+  for (int g = 0; g < 4; g++) {
+    const bool g_swap = g >= 2, g_neg = (g & 1) != 0;
+    for (int l = 0; l < n_layers; l++) {
+      if (phi_swap[l] == g_swap && phi_neg[l] == g_neg) {
+        w_r[n] = weights[l][p].r;
+        w_i[n] = weights[l][p].i;
+        src[n] = txdataF_res_mapped[l] + sc_offset;
+        n++;
+      }
+    }
+    grp[g] = n;
+  }
+  DevAssert(n == n_layers); /* the caller classified every layer */
+  const int e0 = grp[0], e1 = grp[1], e2 = grp[2];
+  c16_t *lo_out = out_lo + sc_offset;
+  c16_t *hi_out = out_hi + sc_offset;
+  const bool wide = __riscv_vlenb() > 32;
+  int done = 0;
+  while (done < re_cnt) {
+    const size_t vl = __riscv_vsetvl_e16m1((size_t)(re_cnt - done));
+    const vint16m1_t zero = __riscv_vmv_v_x_i16m1(0, vl);
+    vint16m1_t lo_r = zero, lo_i = zero, P_r = zero, P_i = zero, Q_r = zero, Q_i = zero;
+    for (int l = 0; l < n_layers; l++) {
+      vint16m1_t xr, xi;
+      if (wide) {
+        const vint32m2_t x = __riscv_vle32_v_i32m2((const int32_t *)(src[l] + done), vl);
+        xr = rvv_c16_re(x, vl);
+        xi = rvv_c16_im(x, vl);
+      } else {
+        const vint16m1x2_t x = __riscv_vlseg2e16_v_i16m1x2((const int16_t *)(src[l] + done), vl);
+        xr = __riscv_vget_v_i16m1x2_i16m1(x, 0);
+        xi = __riscv_vget_v_i16m1x2_i16m1(x, 1);
+      }
+      /* cmac0_prec*(): re = (xr.wr - xi.wi) >> 15, im = high half of (xr.wi + xi.wr) << 1 */
+      const vint32m2_t mr = __riscv_vsub_vv_i32m2(__riscv_vwmul_vx_i32m2(xr, w_r[l], vl), __riscv_vwmul_vx_i32m2(xi, w_i[l], vl), vl);
+      const vint32m2_t mi = __riscv_vwmacc_vx_i32m2(__riscv_vwmul_vx_i32m2(xr, w_i[l], vl), w_r[l], xi, vl);
+      const vint16m1_t tr = __riscv_vnsra_wx_i16m1(mr, 15, vl);
+      const vint16m1_t ti = __riscv_vnsra_wx_i16m1(__riscv_vsll_vx_i32m2(mi, 1, vl), 16, vl);
+      lo_r = __riscv_vsadd_vv_i16m1(lo_r, tr, vl);
+      lo_i = __riscv_vsadd_vv_i16m1(lo_i, ti, vl);
+      if (l < e0) {
+        P_r = __riscv_vsadd_vv_i16m1(P_r, tr, vl);
+        P_i = __riscv_vsadd_vv_i16m1(P_i, ti, vl);
+      } else if (l < e1) {
+        P_r = __riscv_vssub_vv_i16m1(P_r, tr, vl);
+        P_i = __riscv_vssub_vv_i16m1(P_i, ti, vl);
+      } else if (l < e2) {
+        Q_r = __riscv_vsadd_vv_i16m1(Q_r, tr, vl);
+        Q_i = __riscv_vsadd_vv_i16m1(Q_i, ti, vl);
+      } else {
+        Q_r = __riscv_vssub_vv_i16m1(Q_r, tr, vl);
+        Q_i = __riscv_vssub_vv_i16m1(Q_i, ti, vl);
+      }
+    }
+    /* hi = P + j.Q with j.(r,i) = (-i, r); the x86 sign/mullo negation wraps, so -Q_i does too */
+    const vint16m1_t hi_r = __riscv_vsadd_vv_i16m1(P_r, __riscv_vneg_v_i16m1(Q_i, vl), vl);
+    const vint16m1_t hi_i = __riscv_vsadd_vv_i16m1(P_i, Q_r, vl);
+    if (wide) {
+      __riscv_vse32_v_i32m2((int32_t *)(lo_out + done), rvv_c16_pack(lo_r, lo_i, vl), vl);
+      __riscv_vse32_v_i32m2((int32_t *)(hi_out + done), rvv_c16_pack(hi_r, hi_i, vl), vl);
+    } else {
+      __riscv_vsseg2e16_v_i16m1x2((int16_t *)(lo_out + done), __riscv_vcreate_v_i16m1x2(lo_r, lo_i), vl);
+      __riscv_vsseg2e16_v_i16m1x2((int16_t *)(hi_out + done), __riscv_vcreate_v_i16m1x2(hi_r, hi_i), vl);
+    }
+    done += vl;
+  }
 #else /* x86 and anything else simde covers */
   /* Same algebra, interleaved.  Deinterleaving is an aarch64 idea: VPMADDWD multiplies
      adjacent 16-bit pairs, which already matches the |Re Im| layout, so the products are
@@ -1614,6 +1757,33 @@ void nr_layer_precoder_simd(const int n_layers,
    * SIMDe emulation of madd/blend is ~30-47x slower than this on RISC-V.
    * VLEN-agnostic, generic over n_layers, bit-exact with cmac0/cmac_prec
    * (rvv_harness/rvv_precoder_test.c). */
+  /* The SpacemiT A100 (VLEN 1024) runs the segment loads/stores below one element at a time: there, load each c16 as
+     one 32-bit element, split it with narrowing shifts and rebuild it with a zero-extend (2.7x faster, 12.1 -> 4.4 ns
+     per RE at 4 layers). The X100 (VLEN 256) runs vlseg2/vsseg2 at full rate and the split costs it more (3.2 vs
+     4.6 ns per RE), so it keeps them. Same arithmetic either way. */
+  if (__riscv_vlenb() > 32) {
+    c16_t *outb = txdataF_precoded + sc_offset;
+    for (int i = 0; i < re_cnt;) {
+      const size_t vl = __riscv_vsetvl_e32m2((size_t)(re_cnt - i));
+      vint16m1_t yr = __riscv_vmv_v_x_i16m1(0, vl);
+      vint16m1_t yi = __riscv_vmv_v_x_i16m1(0, vl);
+      for (int L = 0; L < n_layers; L++) {
+        const vint32m2_t x = __riscv_vle32_v_i32m2((const int32_t *)(txdataF_res_mapped[L] + sc_offset + i), vl);
+        const vint16m1_t xr = __riscv_vnsra_wx_i16m1(x, 0, vl);
+        const vint16m1_t xi = __riscv_vnsra_wx_i16m1(x, 16, vl);
+        const int16_t wr = weights[L][ant].r, wi = weights[L][ant].i;
+        vint32m2_t mr = __riscv_vsub_vv_i32m2(__riscv_vwmul_vx_i32m2(xr, wr, vl), __riscv_vwmul_vx_i32m2(xi, wi, vl), vl);
+        vint32m2_t mi = __riscv_vwmacc_vx_i32m2(__riscv_vwmul_vx_i32m2(xr, wi, vl), wr, xi, vl);
+        yr = __riscv_vsadd_vv_i16m1(yr, __riscv_vnsra_wx_i16m1(mr, 15, vl), vl);
+        yi = __riscv_vsadd_vv_i16m1(yi, __riscv_vnsra_wx_i16m1(__riscv_vsll_vx_i32m2(mi, 1, vl), 16, vl), vl);
+      }
+      const vuint32m2_t lo = __riscv_vzext_vf2_u32m2(__riscv_vreinterpret_v_i16m1_u16m1(yr), vl);
+      const vuint32m2_t hi = __riscv_vsll_vx_u32m2(__riscv_vzext_vf2_u32m2(__riscv_vreinterpret_v_i16m1_u16m1(yi), vl), 16, vl);
+      __riscv_vse32_v_u32m2((uint32_t *)(outb + i), __riscv_vor_vv_u32m2(lo, hi, vl), vl);
+      i += vl;
+    }
+    return;
+  }
   {
     c16_t *outb = txdataF_precoded + sc_offset;
     for (int i = 0; i < re_cnt;) {

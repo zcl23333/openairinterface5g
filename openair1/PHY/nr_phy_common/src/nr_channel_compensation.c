@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "PHY/sse_intrin.h"
+#include "PHY/TOOLS/tools_defs.h"
 #include "PHY/impl_defs_top.h"
 #include <simde/x86/avx2.h>
 #ifdef __aarch64__
@@ -47,13 +48,15 @@ static inline simde__m256i nr_cpe_id_256(simde__m256i x)
  * wrapping int16 negation in the conjugate (sign_epi16: -(-32768) = -32768).
  * Validated byte-for-byte in openair1/PHY/rvv_harness/rvv_chcomp_test.c. */
 
-#define RVV_LD2(ptr, vl) __riscv_vlseg2e16_v_i16m1x2((const int16_t *)(ptr), (vl))
-#define RVV_RE(t) __riscv_vget_v_i16m1x2_i16m1((t), 0)
-#define RVV_IM(t) __riscv_vget_v_i16m1x2_i16m1((t), 1)
+/* c16_t vectors as e32 elements: unit-stride loads/stores with re/im split by narrowing shifts (rvv_c16_*), instead of
+ * vlseg2/vsseg2, which the A100 runs one element at a time. RVV_RE/RVV_IM take vl from the enclosing scope. */
+#define RVV_LD2(ptr, vl) __riscv_vle32_v_i32m2((const int32_t *)(ptr), (vl))
+#define RVV_RE(t) rvv_c16_re((t), vl)
+#define RVV_IM(t) rvv_c16_im((t), vl)
 
 static inline void rvv_store_c16(c16_t *p, vint16m1_t re, vint16m1_t im, size_t vl)
 {
-  __riscv_vsseg2e16_v_i16m1x2((int16_t *)p, __riscv_vcreate_v_i16m1x2(re, im), vl);
+  __riscv_vse32_v_i32m2((int32_t *)p, rvv_c16_pack(re, im, vl), vl);
 }
 
 /* (re,im) = conj(a) * b >> shift, saturated to int16 */
@@ -73,24 +76,6 @@ static inline void rvv_conj_mult(vint16m1_t ar,
   *im16 = __riscv_vnclip_wx_i16m1(__riscv_vsra_vx_i32m2(im, (size_t)shift, vl), 0, __RISCV_VXRM_RDN, vl);
 }
 
-/* (re,im) = a * b >> shift, saturated to int16 (mirrors oai_mm256_cpx_mult) */
-static inline void rvv_cpx_mult(vint16m1_t ar,
-                                vint16m1_t ai,
-                                vint16m1_t br,
-                                vint16m1_t bi,
-                                int shift,
-                                size_t vl,
-                                vint16m1_t *re16,
-                                vint16m1_t *im16)
-{
-  vint32m2_t re = __riscv_vwmul_vv_i32m2(ar, br, vl);
-  re = __riscv_vsub_vv_i32m2(re, __riscv_vwmul_vv_i32m2(ai, bi, vl), vl);
-  vint32m2_t im = __riscv_vwmul_vv_i32m2(ar, bi, vl);
-  im = __riscv_vadd_vv_i32m2(im, __riscv_vwmul_vv_i32m2(ai, br, vl), vl);
-  *re16 = __riscv_vnclip_wx_i16m1(__riscv_vsra_vx_i32m2(re, (size_t)shift, vl), 0, __RISCV_VXRM_RDN, vl);
-  *im16 = __riscv_vnclip_wx_i16m1(__riscv_vsra_vx_i32m2(im, (size_t)shift, vl), 0, __RISCV_VXRM_RDN, vl);
-}
-
 /* mulhrs(sat16(|a|^2 >> shift), amp) -- both output lanes get this value */
 static inline vint16m1_t rvv_chmag(vint16m1_t ar, vint16m1_t ai, int16_t amp, int shift, size_t vl)
 {
@@ -100,6 +85,23 @@ static inline vint16m1_t rvv_chmag(vint16m1_t ar, vint16m1_t ai, int16_t amp, in
   /* mulhrs = ((x*amp >> 14) + 1) >> 1, truncated to 16 bits (no saturation) */
   p = __riscv_vsra_vx_i32m2(__riscv_vadd_vx_i32m2(__riscv_vsra_vx_i32m2(p, 14, vl), 1, vl), 1, vl);
   return __riscv_vnsra_wx_i16m1(p, 0, vl);
+}
+
+/* chF rotated by the PTRS CPE: oai_mm_cpx_mult(chF, cpe, 15) (wrapping conj, packs saturation), or for the
+ * identity CPE the shortcut of nr_cpe_id_*: max(x - (x > 0), -32767) */
+static inline void rvv_cpe_rot(vint16m1_t *cr, vint16m1_t *ci, c16_t cpe, bool rot, size_t vl)
+{
+  if (!rot) {
+    vbool16_t pr = __riscv_vmsgt_vx_i16m1_b16(*cr, 0, vl), pi = __riscv_vmsgt_vx_i16m1_b16(*ci, 0, vl);
+    *cr = __riscv_vmax_vx_i16m1(__riscv_vsub_vx_i16m1_mu(pr, *cr, *cr, 1, vl), -32767, vl);
+    *ci = __riscv_vmax_vx_i16m1(__riscv_vsub_vx_i16m1_mu(pi, *ci, *ci, 1, vl), -32767, vl);
+    return;
+  }
+  vint16m1_t nci = __riscv_vneg_v_i16m1(*ci, vl);
+  vint32m2_t re = __riscv_vwmacc_vx_i32m2(__riscv_vwmul_vx_i32m2(*cr, cpe.r, vl), cpe.i, nci, vl);
+  vint32m2_t im = __riscv_vwmacc_vx_i32m2(__riscv_vwmul_vx_i32m2(*ci, cpe.r, vl), cpe.i, *cr, vl);
+  *cr = __riscv_vnclip_wx_i16m1(__riscv_vsra_vx_i32m2(re, 15, vl), 0, __RISCV_VXRM_RDN, vl);
+  *ci = __riscv_vnclip_wx_i16m1(__riscv_vsra_vx_i32m2(im, 15, vl), 0, __RISCV_VXRM_RDN, vl);
 }
 
 void nr_channel_compensation(uint32_t buffer_length,
@@ -130,6 +132,7 @@ void nr_channel_compensation(uint32_t buffer_length,
     ampc = QAM256_n3;
   }
   const int shift = (int)output_shift;
+  const bool rot = !(cpe.r == INT16_MAX && cpe.i == 0);
 
   for (int aatx = 0; aatx < nb_layers; aatx++) {
     c16_t *rxComp_l = &rxComp[aatx][symbol * buffer_length];
@@ -143,12 +146,11 @@ void nr_channel_compensation(uint32_t buffer_length,
       const c16_t *chF = chFext[aatx][0];
       for (uint32_t k = 0; k < buffer_length;) {
         size_t vl = __riscv_vsetvl_e16m1(buffer_length - k);
-        vint16m1x2_t sc = RVV_LD2(&chF[k], vl), sx = RVV_LD2(&rxF[k], vl);
-        vint16m1_t cr = RVV_RE(sc), ci = RVV_IM(sc);
+        vint32m2_t sc = RVV_LD2(&chF[k], vl), sx = RVV_LD2(&rxF[k], vl);
+        vint16m1_t cr = RVV_RE(sc), ci = RVV_IM(sc), rr = cr, ri = ci;
+        rvv_cpe_rot(&rr, &ri, cpe, rot, vl);
         vint16m1_t re, im;
-        vint16m1_t crc, cic;
-        rvv_cpx_mult(cr, ci, __riscv_vmv_v_x_i16m1(cpe.r, vl), __riscv_vmv_v_x_i16m1(cpe.i, vl), 15, vl, &crc, &cic);
-        rvv_conj_mult(crc, cic, RVV_RE(sx), RVV_IM(sx), shift, vl, &re, &im);
+        rvv_conj_mult(rr, ri, RVV_RE(sx), RVV_IM(sx), shift, vl, &re, &im);
         rvv_store_c16(&rxComp_l[k], re, im, vl);
         if (mod_order > 2) {
           vint16m1_t m = rvv_chmag(cr, ci, ampa, shift, vl);
@@ -170,7 +172,7 @@ void nr_channel_compensation(uint32_t buffer_length,
           const c16_t *chF2 = chFext[atx][0];
           for (uint32_t k = 0; k < buffer_length;) {
             size_t vl = __riscv_vsetvl_e16m1(buffer_length - k);
-            vint16m1x2_t sc = RVV_LD2(&chF[k], vl), s2 = RVV_LD2(&chF2[k], vl);
+            vint32m2_t sc = RVV_LD2(&chF[k], vl), s2 = RVV_LD2(&chF2[k], vl);
             vint16m1_t re, im;
             rvv_conj_mult(RVV_RE(sc), RVV_IM(sc), RVV_RE(s2), RVV_IM(s2), shift, vl, &re, &im);
             rvv_store_c16(&rho_l[k], re, im, vl);
@@ -186,13 +188,12 @@ void nr_channel_compensation(uint32_t buffer_length,
       const c16_t *chF = chFext[aatx][aarx];
       for (uint32_t k = 0; k < buffer_length;) {
         size_t vl = __riscv_vsetvl_e16m1(buffer_length - k);
-        vint16m1x2_t sc = RVV_LD2(&chF[k], vl), sx = RVV_LD2(&rxF[k], vl);
-        vint16m1_t cr = RVV_RE(sc), ci = RVV_IM(sc);
+        vint32m2_t sc = RVV_LD2(&chF[k], vl), sx = RVV_LD2(&rxF[k], vl);
+        vint16m1_t cr = RVV_RE(sc), ci = RVV_IM(sc), rr = cr, ri = ci;
+        rvv_cpe_rot(&rr, &ri, cpe, rot, vl);
         vint16m1_t re, im;
-        vint16m1_t crc, cic;
-        rvv_cpx_mult(cr, ci, __riscv_vmv_v_x_i16m1(cpe.r, vl), __riscv_vmv_v_x_i16m1(cpe.i, vl), 15, vl, &crc, &cic);
-        rvv_conj_mult(crc, cic, RVV_RE(sx), RVV_IM(sx), shift, vl, &re, &im);
-        vint16m1x2_t oc = RVV_LD2(&rxComp_l[k], vl); // add_epi16 (wrapping) accumulate
+        rvv_conj_mult(rr, ri, RVV_RE(sx), RVV_IM(sx), shift, vl, &re, &im);
+        vint32m2_t oc = RVV_LD2(&rxComp_l[k], vl); // add_epi16 (wrapping) accumulate
         re = __riscv_vadd_vv_i16m1(RVV_RE(oc), re, vl);
         im = __riscv_vadd_vv_i16m1(RVV_IM(oc), im, vl);
         rvv_store_c16(&rxComp_l[k], re, im, vl);
@@ -216,10 +217,10 @@ void nr_channel_compensation(uint32_t buffer_length,
           const c16_t *chF2 = chFext[atx][aarx];
           for (uint32_t k = 0; k < buffer_length;) {
             size_t vl = __riscv_vsetvl_e16m1(buffer_length - k);
-            vint16m1x2_t sc = RVV_LD2(&chF[k], vl), s2 = RVV_LD2(&chF2[k], vl);
+            vint32m2_t sc = RVV_LD2(&chF[k], vl), s2 = RVV_LD2(&chF2[k], vl);
             vint16m1_t re, im;
             rvv_conj_mult(RVV_RE(sc), RVV_IM(sc), RVV_RE(s2), RVV_IM(s2), shift, vl, &re, &im);
-            vint16m1x2_t old = RVV_LD2(&rho_l[k], vl); // adds_epi16 (saturating) accumulate
+            vint32m2_t old = RVV_LD2(&rho_l[k], vl); // adds_epi16 (saturating) accumulate
             re = __riscv_vsadd_vv_i16m1(RVV_RE(old), re, vl);
             im = __riscv_vsadd_vv_i16m1(RVV_IM(old), im, vl);
             rvv_store_c16(&rho_l[k], re, im, vl);
@@ -232,7 +233,6 @@ void nr_channel_compensation(uint32_t buffer_length,
 }
 
 #else
-
 
 void nr_channel_compensation(uint32_t buffer_length,
                              uint32_t pdsch_buf_size_max,
@@ -451,6 +451,7 @@ void nr_channel_compensation(uint32_t buffer_length,
 }
 
 #endif /* __riscv && __riscv_vector */
+
 // ---- width-parameterized fused inner-RX kernels (AVX2 / SSE->NEON) ----
 // Same source instantiated per width from the .c.inc files; the public entries below dispatch.
 // aarch64 runs only w128 (SIMDe maps 256-bit to 2x128 NEON, slower than native 128).
@@ -544,6 +545,20 @@ void nr_inner_rx_2layer_ml(uint32_t length,
 // descramble it in place (+-1 int16 multiply, bit-exact with the codeword unscrambling pass).
 static void nr_demap_descramble(int nb_layer, int mod_order, uint32_t length, int16_t *layers[], const int16_t *scramble, int16_t *llr_cw)
 {
+#if defined(__riscv) && defined(__riscv_vector)
+  // same products as mullo_epi16 (low 16 bits); a single layer is copied and descrambled in one pass
+  if (scramble) {
+    const int16_t *src = nb_layer > 1 ? llr_cw : layers[0];
+    if (nb_layer > 1)
+      nr_layer_demapping((uint8_t)nb_layer, (uint8_t)mod_order, (int)length, layers, llr_cw);
+    const size_t n = (size_t)length * nb_layer * mod_order;
+    for (size_t k = 0, vl; k < n; k += vl) {
+      vl = __riscv_vsetvl_e16m4(n - k);
+      __riscv_vse16_v_i16m4(&llr_cw[k], __riscv_vmul_vv_i16m4(__riscv_vle16_v_i16m4(&src[k], vl), __riscv_vle16_v_i16m4(&scramble[k], vl), vl), vl);
+    }
+    return;
+  }
+#endif
   if (nb_layer > 1)
     nr_layer_demapping((uint8_t)nb_layer, (uint8_t)mod_order, (int)length, layers, llr_cw);
   else if (layers[0] != llr_cw)
@@ -580,11 +595,12 @@ bool nr_inner_rx(uint32_t length,
                  c16_t *mag_a[nb_layer],
                  c16_t *mag_b[nb_layer],
                  c16_t *mag_c[nb_layer],
+                 c16_t *rho00,
                  c16_t *rho01,
                  c16_t *rho10,
+                 c16_t *rho11,
                  int output_shift,
                  bool fuse,
-                 bool ml2,
                  int lbest,
                  float lambda,
                  int16_t *layer_scratch[nb_layer],
@@ -613,7 +629,7 @@ bool nr_inner_rx(uint32_t length,
     return true;
   }
 
-  if (nb_layer == 2 && ml2) {
+  if (nb_layer == 2) {
     if (fuse) {
 #if defined(NR_LBEST_F16)
       if (mod_order >= 6 && length >= (uint32_t)nr_lbest_f16_lanes() && nr_lbest_f16_enabled()) { // MRC, Gram, detector in FP16
@@ -622,15 +638,32 @@ bool nr_inner_rx(uint32_t length,
         return true;
       }
 #endif
+      AssertFatal(lbest != NR_LBEST_L1, "2-layer L = 1 is fused only in FP16 (see nr_inner_rx_2layer_fused)\n");
       nr_inner_rx_2layer_ml(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, lbest, lambda, output_shift,
                             cw ? NULL : layer_scratch[0], cw ? NULL : layer_scratch[1], llr_cw, cw ? scramble : NULL);
       return true;
     }
-    nr_compute_ML_llr(rxComp[0], rxComp[1], mag_a[0], mag_a[1], layer_scratch[0], layer_scratch[1], rho01, rho10, length, mod_order, lbest, lambda);
+    if (lbest == NR_LBEST_L1)
+      nr_compute_lbest1_llr(rxComp[0], rxComp[1], rho00, rho01, rho10, rho11, layer_scratch[0], layer_scratch[1], length, mod_order, lambda);
+    else
+      nr_compute_ML_llr(rxComp[0], rxComp[1], mag_a[0], mag_a[1], layer_scratch[0], layer_scratch[1], rho01, rho10, length, mod_order, lbest, lambda);
     if (cw)
       nr_demap_descramble(2, mod_order, length, layer_scratch, scramble, llr_cw);
     return true;
   }
 
   return false;
+}
+
+bool nr_inner_rx_2layer_fused(bool fuse_env, int mod_order, uint32_t length, int lbest)
+{
+  const bool f16 = mod_order >= 6 && nr_lbest_f16_enabled();
+  if (lbest == NR_LBEST_L1) {
+#if defined(NR_LBEST_F16)
+    return f16 && length >= (uint32_t)nr_lbest_f16_lanes();
+#else
+    return false;
+#endif
+  }
+  return fuse_env || f16;
 }

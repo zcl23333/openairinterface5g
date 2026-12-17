@@ -1311,4 +1311,28 @@ c16_t get_sin_cos(double phase);
 }
 #endif
 
+#if defined(__riscv) && defined(__riscv_vector)
+#include <riscv_vector.h>
+// c16_t vectors handled as e32 elements: unit-stride access, as segment loads/stores are element-serial on some cores
+// (SpacemiT X100)
+static inline vint16m1_t rvv_c16_re(vint32m2_t v, size_t vl)
+{
+  return __riscv_vnsra_wx_i16m1(v, 0, vl);
+}
+static inline vint16m1_t rvv_c16_im(vint32m2_t v, size_t vl)
+{
+  return __riscv_vnsra_wx_i16m1(v, 16, vl);
+}
+static inline vint32m2_t rvv_c16_pack(vint16m1_t re, vint16m1_t im, size_t vl)
+{
+  const vuint32m2_t r = __riscv_vzext_vf2_u32m2(__riscv_vreinterpret_v_i16m1_u16m1(re), vl);
+  const vuint32m2_t i = __riscv_vzext_vf2_u32m2(__riscv_vreinterpret_v_i16m1_u16m1(im), vl);
+  return __riscv_vreinterpret_v_u32m2_i32m2(__riscv_vor_vv_u32m2(r, __riscv_vsll_vx_u32m2(i, 16, vl), vl));
+}
+// sat16(v >> shift): the srai + packs_epi32 of the SSE paths
+static inline vint16m1_t rvv_sra_sat16(vint32m2_t v, int shift, size_t vl)
+{
+  return __riscv_vnclip_wx_i16m1(v, shift, __RISCV_VXRM_RDN, vl);
+}
+#endif
 #endif //__PHY_TOOLS_DEFS__H__
