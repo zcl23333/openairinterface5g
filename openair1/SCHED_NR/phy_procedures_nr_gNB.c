@@ -402,7 +402,7 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
 
   start_meas(&gNB->dci_generation_stats);
   for (int i = 0; i < UL_dci_req->numPdus; ++i)
-    nr_generate_dci(gNB, &UL_dci_req->ul_dci_pdu_list[i].pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot, prb_mask_words);
+    nr_generate_dci(gNB, &UL_dci_req->ul_dci_pdu_list[i].pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot);
   stop_meas(&gNB->dci_generation_stats);
 
   int num_pdsch = 0;
@@ -416,7 +416,7 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
         break;
       case NFAPI_NR_DL_TTI_PDCCH_PDU_TYPE:
         start_meas(&gNB->dci_generation_stats);
-        nr_generate_dci(gNB, &dl_tti_pdu->pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot, prb_mask_words);
+        nr_generate_dci(gNB, &dl_tti_pdu->pdcch_pdu.pdcch_pdu_rel15, &gNB->frame_parms, slot);
         stop_meas(&gNB->dci_generation_stats);
         break;
       case NFAPI_NR_DL_TTI_CSI_RS_PDU_TYPE:

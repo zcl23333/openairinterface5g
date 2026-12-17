@@ -12,8 +12,7 @@
 void nr_generate_dci(PHY_VARS_gNB *gNB,
                      const nfapi_nr_dl_tti_pdcch_pdu_rel15_t *pdcch_pdu_rel15,
                      NR_DL_FRAME_PARMS *frame_parms,
-                     int slot,
-                     int prb_mask_words);
+                     int slot);
 
 void nr_fill_dci(PHY_VARS_gNB *gNB,
                  int frame,
