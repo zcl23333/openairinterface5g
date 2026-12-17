@@ -1299,6 +1299,19 @@ int nr_rx_pusch_group_tp(PHY_VARS_gNB *gNB,
         .ans = &pow_ans};
     pushTpool(&gNB->threadPool, (task_t){.func = pusch_power_job, .args = &pow_jobs[aa_pusch]});
   }
+  {
+    static int pd2 = 0;
+    if (pd2 < 400 && num_sp_streams > 0 && pow_jobs[0].rxdataF != NULL) {
+      const puschPowerJob_t *pj = &pow_jobs[0];
+      const c16_t *xp = pj->rxdataF + pj->offset + pj->start_symbol * pj->symbol_size;
+      LOG_I(NR_PHY,
+            "[powdbg2] #%d frame=%d slot=%d depth=%d ptr=%p off=%d len=%d sym=%d..%d ofdm=%d x0=(%d,%d) x1=(%d,%d) x2=(%d,%d)\n",
+            pd2, frame, slot, RU_RX_SLOT_DEPTH, (const void *)pj->rxdataF, pj->offset, pj->len,
+            pj->start_symbol, pj->end_symbol, pj->symbol_size,
+            xp[0].r, xp[0].i, xp[1].r, xp[1].i, xp[2].r, xp[2].i);
+      pd2++;
+    }
+  }
 
   // all (layer, DMRS symbol) pairs at once, so their antenna jobs share the pool
   nr_pusch_chest_job_t chest_jobs[NR_SYMBOLS_PER_SLOT * NR_MAX_NB_LAYERS];
