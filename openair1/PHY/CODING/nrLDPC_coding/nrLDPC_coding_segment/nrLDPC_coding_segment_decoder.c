@@ -112,8 +112,6 @@ static inline int uldec_prep_chunk_kb(void)
 static void nr_process_decode_segment(void *arg)
 {
   nrLDPC_decoding_parameters_t *rdata = (nrLDPC_decoding_parameters_t *)arg;
-  struct timespec prof_t0;
-  clock_gettime(CLOCK_MONOTONIC, &prof_t0); /* [uldec-prof] whole-task timer */
   t_nrLDPC_dec_params *p_decoderParms = &rdata->decoderParms;
   const int K = rdata->K;
   const int Kprime = K - rdata->F;
@@ -205,16 +203,8 @@ static void nr_process_decode_segment(void *arg)
       int j = 0;
       /* punctured head -> 0 */
       memset(l, 0, (size_t)z2);
-      /* [prep-prefetch] OAI_ULDEC_PREFETCH=1: hide the DRAM latency of the 26 KB
-       * HARQ read (rdata->d) that dominates prep on the A100 cluster. */
-      static int pf_on = -1;
-      if (pf_on < 0) {
-        pf_on = 0;
-      }
       j = z2;
       for (; j + 16 <= Kprime; j += 16) {
-        if (pf_on)
-          __builtin_prefetch(rdata->d + (j - z2) + 512, 0, 1);
         simde__m128i lo = simde_mm_loadu_si128((simde__m128i *)(rdata->d + (j - z2)));
         simde__m128i hi = simde_mm_loadu_si128((simde__m128i *)(rdata->d + (j - z2) + 8));
         simde_mm_storeu_si128((simde__m128i *)(l + j), simde_mm_packs_epi16(lo, hi));
@@ -228,8 +218,6 @@ static void nr_process_decode_segment(void *arg)
         memset(l + Kprime, 127, (size_t)rdata->F);
       j = K;
       for (; j + 16 <= n_llr; j += 16) {
-        if (pf_on)
-          __builtin_prefetch(rdata->d + (j - z2) + 512, 0, 1);
         simde__m128i lo = simde_mm_loadu_si128((simde__m128i *)(rdata->d + (j - z2)));
         simde__m128i hi = simde_mm_loadu_si128((simde__m128i *)(rdata->d + (j - z2) + 8));
         simde_mm_storeu_si128((simde__m128i *)(l + j), simde_mm_packs_epi16(lo, hi));
@@ -275,33 +263,6 @@ static void nr_process_decode_segment(void *arg)
     *rdata->decodeSuccess = false;
   }
   stop_meas(&rdata->ts_ldpc_decode);
-  /* [uldec-prof] stage breakdown of one CB segment; OAI_ULDEC_PROF=1, every 200th.
-   * deint/unmatch/prep are the 38.212 wrapper stages, decode includes the
-   * result memcpy, rest is task bookkeeping (launch/answer/branch). */
-  {
-    static unsigned long uldec_prof_n = 0;
-    if (0 && ((uldec_prof_n++ % 200) == 0)) {
-      struct timespec prof_t1;
-      clock_gettime(CLOCK_MONOTONIC, &prof_t1);
-      const double d_deint = get_time_meas_us(&rdata->ts_deinterleave);
-      const double d_unmatch = get_time_meas_us(&rdata->ts_rate_unmatch);
-      const double d_prep = get_time_meas_us(&rdata->ts_seg_prep);
-      const double d_dec = get_time_meas_us(&rdata->ts_ldpc_decode);
-      const double tot = (prof_t1.tv_sec - prof_t0.tv_sec) * 1e6 + (prof_t1.tv_nsec - prof_t0.tv_nsec) / 1e3;
-      fprintf(stderr,
-              "[uldec-prof] Z=%-3d C=%-2d A=%-5d deint=%6.1f unmatch=%6.1f prep=%6.1f decode=%7.1f"
-              " rest=%5.1f total=%7.1f us\n",
-              rdata->Z,
-              rdata->C,
-              rdata->A,
-              d_deint,
-              d_unmatch,
-              d_prep,
-              d_dec,
-              tot - d_deint - d_unmatch - d_prep - d_dec,
-              tot);
-    }
-  }
 
   // Task completed
   completed_task_ans(rdata->ans);
@@ -323,25 +284,6 @@ int nrLDPC_prepare_TB_decoding(nrLDPC_slot_decoding_parameters_t *nrLDPC_slot_de
                                thread_info_tm_t *t_info)
 {
   nrLDPC_TB_decoding_parameters_t *nrLDPC_TB_decoding_parameters = &nrLDPC_slot_decoding_parameters->TBs[pusch_id];
-
-  /* [uldec-cb] One line per TB gives the real code-block geometry, so the decode
-   * timing can be compared against ldpctest (Zc=384 costs 200-300us there).
-   * ul-dec tasks are pushed per segment => the probe's n is the code-block count.
-   * Enable with OAI_ULDEC_CB=1; every 50th TB only, to keep the slot timing clean. */
-  {
-    static unsigned long uldec_cb_n = 0;
-    if (0 && ((uldec_cb_n % 50) == 0))
-      printf("[uldec-cb] tb=%-6lu A(TBS_bytes)=%-5d C=%-2d Zc=%-3d K=%-5d BG=%d E=%-5d Qm=%d\n",
-             uldec_cb_n,
-             nrLDPC_TB_decoding_parameters->A,
-             nrLDPC_TB_decoding_parameters->C,
-             nrLDPC_TB_decoding_parameters->Z,
-             nrLDPC_TB_decoding_parameters->K,
-             nrLDPC_TB_decoding_parameters->BG,
-             nrLDPC_TB_decoding_parameters->E,
-             nrLDPC_TB_decoding_parameters->Qm);
-    uldec_cb_n++;
-  }
 
   *nrLDPC_TB_decoding_parameters->processedSegments = 0;
   t_nrLDPC_dec_params decParams = {.check_crc = check_crc};
@@ -407,13 +349,6 @@ int nrLDPC_prepare_TB_decoding(nrLDPC_slot_decoding_parameters_t *nrLDPC_slot_de
      * runs for free in parallel with the pushed ones. */
     const int last = (r == nrLDPC_TB_decoding_parameters->C - 1);
     if ((nrLDPC_TB_decoding_parameters->C == 1 || last) && uldec_inline_enabled()) {
-      static unsigned long n_inline = 0;
-      if (0 && ((n_inline % 50) == 0))
-        fprintf(stderr, "[uldec-inline] tb=%lu C=%d r=%d A=%d K=%d Z=%d -> inline\n",
-                n_inline, nrLDPC_TB_decoding_parameters->C, r,
-                nrLDPC_TB_decoding_parameters->A,
-                nrLDPC_TB_decoding_parameters->K, nrLDPC_TB_decoding_parameters->Z);
-      n_inline++;
       nr_process_decode_segment(rdata);
     } else {
       pushTpool_tag(nrLDPC_slot_decoding_parameters->threadPool, t, "ul-dec");
