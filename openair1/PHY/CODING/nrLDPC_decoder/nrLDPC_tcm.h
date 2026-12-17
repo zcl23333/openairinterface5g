@@ -32,8 +32,10 @@
  * no shared bookkeeping.  NR_LDPC_TCM_MAIN_MAX must equal K3_TCM_MAIN_MAX in
  * core_mem.c.
  *
- * Fallback: if /dev/tcm is missing (or OAI_LDPC_TCM=0) an aligned heap slab is
- * returned instead, and the reason is printed once.  Callers must not care.
+ * Fallback: an aligned heap slab is returned instead, and the reason is printed
+ * once, when the thread does not run on an A100 core (cpu < 8), when its core
+ * pair's banks are already taken, or when /dev/tcm is missing.  There is no env
+ * switch for any of this.  Callers must not care.
  */
 
 #ifndef __NR_LDPC_TCM__H__
@@ -124,11 +126,11 @@ static inline int8_t *nrLDPC_tcm_base(void)
   nrLDPC_tcm_state = -1;
   /* [k3-simplify] Banked TCM is available to every decoder thread; there is no
    * switch.  nrLDPC_tcm_slab() below refuses it on the X100 cores (cpu < 8) and falls
-   * back to the aligned heap when the thread's bank pair is already taken, so a thread
-   * only ever lands in TCM when it runs on an A100 core.  This is the old
-   * OAI_LDPC_TCM=1 behaviour, which was the default.  It must NOT depend on
-   * OAI_FEC_A100 any more: the decode pool is configured by k3_tuning.fec_a100 in the
-   * configuration file, so that environment variable is normally empty. */
+   * back to the 128-byte aligned heap otherwise, or when the thread's bank pair is
+   * already taken, so a thread only ever lands in TCM when it runs on an A100 core.
+   * It must NOT depend on OAI_FEC_A100 any more: the decode pool is configured by
+   * k3_tuning.fec_a100 in the configuration file, so that environment variable is
+   * normally empty. */
 #if defined(NR_LDPC_TCM_HAVE_DEV)
   {
     int fd = open("/dev/tcm", O_RDWR);

@@ -121,12 +121,6 @@ one_measurement_t test_ldpc(short max_iterations,
 
   t_nrLDPC_dec_params decParams[MAX_NUM_DLSCH_SEGMENTS] = {0};
 
-  /* The decoder API takes a t_nrLDPC_time_stats*, so keep a valid object to pass;
-   * the stage timers that used to fill it are gone (2ccd16b510) and nothing reads
-   * it any more.  Not NULL: ldpctest dlopens libldpc<xxx>.so on request and an
-   * older build's decoder still writes into it. */
-  t_nrLDPC_time_stats decoder_profiler = {0};
-
   int32_t n_iter = 0;
 
   reset_meas(&time);
@@ -497,10 +491,12 @@ one_measurement_t test_ldpc(short max_iterations,
       start_meas(&ret.time_decoder);
       set_abort(&dec_abort, false);
 
+      /* p_profiler: the decoder's decode-stage timers are gone (2ccd16b510),
+       * so there is nothing to collect and the parameter is unused. */
       n_iter = ldpc_toCompare.LDPCdecoder(&decParams[j],
                                           (int8_t *)channel_output_fixed[j],
                                           estimated_output[j],
-                                          &decoder_profiler,
+                                          NULL,
                                           &dec_abort);
       stop_meas(&ret.time_decoder);
 
