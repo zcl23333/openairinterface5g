@@ -216,6 +216,19 @@ void pushTpool(tpool_t* tpool, task_t task)
   push_not_q(&q_arr[index % len_thr], task);
 }
 
+/* [k3] upstream API: initNamedTpool() with a per-worker thread_init() callback.
+ * Our pool starts its workers inside initNamedTpool() and has no per-worker init hook,
+ * so the callback is only recorded (TODO: call it from the worker entry when the
+ * --thread-pool-ldpc / inner-RX _tcm path is actually enabled). */
+static void (*k3_tpool_thread_init_hook)(void) = NULL;
+
+void initNamedTpoolInit(char *params, tpool_t *pool, bool performanceMeas, char *name, void (*thread_init)(void))
+{
+  k3_tpool_thread_init_hook = thread_init;
+  initNamedTpool(params, pool, performanceMeas, name);
+  (void)k3_tpool_thread_init_hook;
+}
+
 void pushTpool_tag(tpool_t* tpool, task_t task, const char *tag)
 {
   task.tag = tag;

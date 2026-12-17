@@ -61,6 +61,12 @@ void abortTpool(tpool_t *t);
 /// @param name Name of the theadpool, will be used as pthread names for the pool worker threads
 void initNamedTpool(char *params,tpool_t *pool, bool performanceMeas, char *name);
 
+/// @brief As initNamedTpool(), plus a per-worker thread_init() callback (upstream API, for
+///        the --thread-pool-ldpc pool whose workers claim core-local memory).  [k3] Our pool
+///        has no per-worker init hook yet, so the callback is recorded but not invoked; the
+///        option defaults to NULL, so nothing changes for the default configuration.
+void initNamedTpoolInit(char *params, tpool_t *pool, bool performanceMeas, char *name, void (*thread_init)(void));
+
 /// @brief Initialize a threadpool with floating core worker threads only
 /// @param nbThreads number of floating core worker threads
 /// @param pool Threadpool

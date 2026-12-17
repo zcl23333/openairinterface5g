@@ -44,6 +44,7 @@ char k3_tpool_rx_conf[64] = "";
 #include "nfapi_nr_interface_scf.h"
 #include "notified_fifo.h"
 #include "thread-pool.h"
+#include "core_mem.h"
 #include "time_meas.h"
 #include "utils.h"
 
@@ -439,6 +440,17 @@ void init_gNB_Tpool(int inst)
 #else
   initTpool(get_softmodem_params()->threadPoolConfig, &gNB->threadPool, cpumeas(CPUMEAS_GETSTATE));
 #endif
+
+  /* [ldpc-pool] upstream's dedicated LDPC encoding worker pool (--thread-pool-ldpc).
+   * Off unless the option is given, so the default path stays unchanged. */
+  if (get_softmodem_params()->threadPoolLdpcConfig) {
+    initNamedTpoolInit(get_softmodem_params()->threadPoolLdpcConfig,
+                       &gNB->ldpcPool,
+                       cpumeas(CPUMEAS_GETSTATE),
+                       "Tpool-ldpc",
+                       core_mem_thread_init);
+    gNB->ldpcTpool = &gNB->ldpcPool;
+  }
 
   // L1 RX result FIFO
   initNotifiedFIFO(&gNB->resp_L1);
