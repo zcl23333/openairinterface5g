@@ -61,18 +61,6 @@ static inline bool prb_is_rotated(const uint64_t *prb_mask, int prb)
   return (prb_mask[prb >> 6] >> (prb & 63)) & 0x1;
 }
 
-static inline void mark_prb(uint64_t *prb_mask, int prb_mask_words, int symbol, int prb)
-{
-  uint64_t *symbol_mask = prb_mask + symbol * prb_mask_words;
-  symbol_mask[prb >> 6] |= UINT64_C(1) << (prb & 63);
-}
-
-static inline void mark_prb_range(uint64_t *prb_mask, int prb_mask_words, int symbol, int first_prb, int nb_prb)
-{
-  for (int prb = first_prb; prb < first_prb + nb_prb; prb++)
-    mark_prb(prb_mask, prb_mask_words, symbol, prb);
-}
-
 static inline void apply_nr_rotation_TX_segment(const NR_DL_FRAME_PARMS *fp,
                                                 c16_t *txdataF,
                                                 const c16_t *symbol_rotation,
@@ -109,6 +97,64 @@ static void apply_nr_rotation_TX_masked(const NR_DL_FRAME_PARMS *fp,
           prb++;
         if (prb > start_prb) {
           apply_nr_rotation_TX_segment(fp, txdataF[aa], symbol_rotation, slot, symbol, start_prb, prb - start_prb);
+        }
+      }
+    }
+  }
+}
+
+/* [k3] PRB mask of what the *global* DL TX rotation still has to do: the whole
+ * slot MINUS the PDSCH allocation.
+ *
+ * nr_generate_pdsch() rotates the PDSCH REs itself, per PRB, on the precoded
+ * samples (the four `if (gNB->phase_comp)` blocks in nr_dlsch.c).  For each
+ * PDSCH PDU that covers exactly
+ *     symbols [StartSymbolIndex, StartSymbolIndex + NrOfSymbols)   (DMRS included)
+ *   x the allocated PRBs of its frequency allocation, as absolute PRB numbers:
+ *     BWPStart + block_start .. BWPStart + block_end for every block of the
+ *     allocation bitmap (rbStart/rbSize when resourceAlloc == 1, rbBitmap when
+ *     it is 0) -- the same computation nr_generate_pdsch() does for
+ *     dlsch->freq_alloc.
+ * Those REs are cleared from the mask, so the global pass rotates them not at
+ * all and every RE of the slot is rotated exactly once.  Everything else
+ * (PDCCH, PBCH/SSB, CSI-RS, PRS, unused REs) stays in the mask. */
+static void tx_rotation_prb_mask(const nfapi_nr_dl_tti_request_t *DL_req,
+                                 const NR_DL_FRAME_PARMS *fp,
+                                 int prb_mask_words,
+                                 uint64_t *prb_mask)
+{
+  for (int symbol = 0; symbol < fp->symbols_per_slot; symbol++) {
+    uint64_t *symbol_mask = prb_mask + symbol * prb_mask_words;
+    memset(symbol_mask, 0, prb_mask_words * sizeof(*symbol_mask));
+    for (int prb = 0; prb < fp->N_RB_DL; prb++)
+      symbol_mask[prb >> 6] |= UINT64_C(1) << (prb & 63);
+  }
+  if (DL_req == NULL)
+    return;
+
+  for (int i = 0; i < DL_req->dl_tti_request_body.nPDUs; ++i) {
+    const nfapi_nr_dl_tti_request_pdu_t *pdu = &DL_req->dl_tti_request_body.dl_tti_pdu_list[i];
+    if (pdu->PDUType != NFAPI_NR_DL_TTI_PDSCH_PDU_TYPE)
+      continue;
+    const nfapi_nr_dl_tti_pdsch_pdu_rel15_t *rel15 = &pdu->pdsch_pdu.pdsch_pdu_rel15;
+    freq_alloc_bitmap_t freq_alloc;
+    if (rel15->resourceAlloc == 0) {
+      const int alloc_size = (rel15->BWPSize / 8) + (rel15->BWPSize % 8 > 0);
+      freq_alloc = set_start_end_from_bitmap(rel15->BWPSize, alloc_size, rel15->rbBitmap);
+    } else {
+      freq_alloc = set_bitmap_from_start_size(rel15->rbStart, rel15->rbSize);
+    }
+    const int first_symbol = rel15->StartSymbolIndex;
+    const int last_symbol = first_symbol + rel15->NrOfSymbols;
+    for (int symbol = first_symbol < 0 ? 0 : first_symbol;
+         symbol < last_symbol && symbol < fp->symbols_per_slot;
+         symbol++) {
+      uint64_t *symbol_mask = prb_mask + symbol * prb_mask_words;
+      int pos = 0, block_start, block_end;
+      while (find_next_rb_block(freq_alloc.bitmap, rel15->BWPSize, &pos, &block_start, &block_end)) {
+        for (int prb = block_start + rel15->BWPStart; prb <= block_end + rel15->BWPStart; prb++) {
+          if (prb >= 0 && prb < fp->N_RB_DL)
+            symbol_mask[prb >> 6] &= ~(UINT64_C(1) << (prb & 63));
         }
       }
     }
@@ -243,19 +289,6 @@ void nr_common_signal_procedures(PHY_VARS_gNB *gNB, int frame, int slot, const n
 #endif
 
   nr_generate_pbch(gNB, ssb_pdu, txdataF[ant_port], ssb_start_symbol, n_hf, frame, cfg, fp);
-
-  if (!gNB->phase_comp)
-    return;
-
-  uint64_t local_phase_comp_prb_mask[fp->symbols_per_slot][prb_mask_words];
-  memset(local_phase_comp_prb_mask, 0, sizeof(local_phase_comp_prb_mask));
-  const int ssb_start_prb = fp->ssb_start_subcarrier / NR_NB_SC_PER_RB;
-  const int ssb_nb_prb = (fp->ssb_start_subcarrier % NR_NB_SC_PER_RB + 240 + NR_NB_SC_PER_RB - 1) / NR_NB_SC_PER_RB;
-  for (int symbol = ssb_start_symbol; symbol < ssb_start_symbol + NR_N_SYMBOLS_SSB; symbol++)
-    mark_prb_range(&local_phase_comp_prb_mask[0][0], prb_mask_words, symbol, ssb_start_prb, ssb_nb_prb);
-
-  /* the SSB was written to txdataF[ant_port] above, so rotate that port -- not port 0 */
-  c16_t *ssb_txdataF[] = {txdataF[ant_port]};
 }
 
 // clearing beam information to be provided to RU for all slots (DL and UL)
@@ -321,51 +354,12 @@ static void nr_generate_csi_rs_gNB(PHY_VARS_gNB *gNB, int slot, const nfapi_nr_d
                      csi_params->power_control_offset_ss,
                      csi_params->cdm_type,
                      gNB->common_vars.txdataF + ant_port_offset);
-
-  if (!gNB->phase_comp)
-    return;
-
-  uint64_t local_phase_comp_prb_mask[gNB->frame_parms.symbols_per_slot][prb_mask_words];
-  memset(local_phase_comp_prb_mask, 0, sizeof(local_phase_comp_prb_mask));
-  for (int rb = csi_params->start_rb; rb < csi_params->start_rb + csi_params->nr_of_rbs; rb++) {
-    if ((csi_params->freq_density <= 1) && (csi_params->freq_density != (rb % 2)))
-      continue;
-    for (int j = 0; j < mapping_parms.size; j++) {
-      for (int lp = 0; lp <= mapping_parms.lprime; lp++) {
-        const int symbol = mapping_parms.loverline[j] + lp;
-        mark_prb(&local_phase_comp_prb_mask[0][0], prb_mask_words, symbol, rb);
-      }
-    }
-  }
-
-}
-
-static nfapi_nr_dl_tti_prs_pdu_rel16_t get_prs_pdu(const prs_config_t *prs_config)
-{
-  return (nfapi_nr_dl_tti_prs_pdu_rel16_t){.combSize = prs_config->CombSize,
-                                           .combOffset = prs_config->REOffset,
-                                           .nIdPrs = prs_config->NPRSID,
-                                           .numSymbols = prs_config->NumPRSSymbols,
-                                           .firstSymbol = prs_config->SymbolStart,
-                                           .numRbs = prs_config->NumRB,
-                                           .startRb = prs_config->RBOffset,
-                                           .symbolPuncturingBitmap = 0x3FFF};
 }
 
 static void nr_generate_prs_gNB(PHY_VARS_gNB *gNB, int slot, int slot_prs, prs_config_t *prs_config, int prb_mask_words)
 {
   const NR_DL_FRAME_PARMS *fp = &gNB->frame_parms;
   nr_generate_prs(slot_prs, gNB->common_vars.txdataF[0], AMP, prs_config, fp);
-
-  if (!gNB->phase_comp)
-    return;
-
-  uint64_t local_phase_comp_prb_mask[fp->symbols_per_slot][prb_mask_words];
-  memset(local_phase_comp_prb_mask, 0, sizeof(local_phase_comp_prb_mask));
-  for (int symbol = prs_config->SymbolStart; symbol < prs_config->SymbolStart + prs_config->NumPRSSymbols; symbol++)
-    mark_prb_range(&local_phase_comp_prb_mask[0][0], prb_mask_words, symbol, prs_config->RBOffset, prs_config->NumRB);
-
-  c16_t *prs_txdataF[] = {gNB->common_vars.txdataF[0]};
 }
 
 
@@ -457,21 +451,23 @@ void phy_procedures_gNB_TX(PHY_VARS_gNB *gNB,
     nr_generate_pdsch(gNB, num_pdsch, gNB->dlsch, frame, slot);
   }
 
-  //apply the OFDM symbol rotation here  [graft] restored: our baseline did one
-  //global pass; upstream rotates SSB/CSI/PRS per PRB inside their generators
-  //(disabled above) and relies on nr_generate_pdsch() doing the same -- our K3
-  //nr_dlsch.c does not, so PDSCH was leaving the gNB un-rotated (SIB1 undecodable).
+  /* One rotation per RE: the PDSCH allocation is rotated per PRB by nr_dlsch.c
+   * (after nr_generate_pdsch() has precoded it, below), so this pass covers the
+   * rest of the slot only -- PDCCH, PBCH/SSB, CSI-RS, PRS and the unused REs.
+   * tx_rotation_prb_mask() is the exact PDSCH footprint it subtracts. */
   start_meas(&gNB->phase_comp_stats);
+  if (gNB->phase_comp) {
+    uint64_t rotate_prb_mask[fp->symbols_per_slot][prb_mask_words];
+    tx_rotation_prb_mask(DL_req, fp, prb_mask_words, &rotate_prb_mask[0][0]);
+    apply_nr_rotation_TX_masked(fp,
+                                gNB->common_vars.txdataF,
+                                fp->nb_antennas_tx,
+                                fp->symbol_rotation[0],
+                                slot,
+                                &rotate_prb_mask[0][0],
+                                prb_mask_words);
+  }
   for (int aa = 0; aa < fp->nb_antennas_tx; aa++) {
-    if (gNB->phase_comp) {
-      apply_nr_rotation_TX(fp,
-                           gNB->common_vars.txdataF[aa],
-                           fp->symbol_rotation[0],
-                           slot,
-                           fp->N_RB_DL,
-                           0,
-                           fp->Ncp == NR_EXTENDED ? 12 : 14);
-    }
     T(T_GNB_PHY_DL_OUTPUT_SIGNAL,
       T_INT(0),
       T_INT(frame),

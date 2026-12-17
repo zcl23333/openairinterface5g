@@ -1024,7 +1024,7 @@ static void nr_pdsch_symbol_processing(void *arg)
                        block_end - block_start + 1,
                        txdataF_offset_per_symbol);
 
-        if (0 && gNB->phase_comp) { /* [k3] disabled: phy_procedures_nr_gNB_TX does ONE global apply_nr_rotation_TX */
+        if (gNB->phase_comp) {
           const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
           const int nsc = (block_end - block_start + 1) * NR_NB_SC_PER_RB;
           const c16_t rot = frame_parms->symbol_rotation[0][symb_offset + l_symbol];
@@ -1066,7 +1066,7 @@ static void nr_pdsch_symbol_processing(void *arg)
                                  block_end - block_start + 1,
                                  txdataF_offset_per_symbol);
         DevAssert(ok); /* nr_pdsch_2x4_usable() already vetted the PMI */
-        if (0 && gNB->phase_comp) { /* [k3] disabled: phy_procedures_nr_gNB_TX does ONE global apply_nr_rotation_TX */
+        if (gNB->phase_comp) {
           const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
           const int nsc = (block_end - block_start + 1) * NR_NB_SC_PER_RB;
           const c16_t rot = frame_parms->symbol_rotation[0][symb_offset + l_symbol];
@@ -1091,7 +1091,7 @@ static void nr_pdsch_symbol_processing(void *arg)
         bool ok = do_txdataF_Nx4(txdataF, symbol_sz, txdataF_precoding, gNB, rel15, rdata->ant_to_map,
                                  block_start, block_end - block_start + 1, txdataF_offset_per_symbol);
         DevAssert(ok);
-        if (0 && gNB->phase_comp) { /* [k3] disabled: phy_procedures_nr_gNB_TX does ONE global apply_nr_rotation_TX */
+        if (gNB->phase_comp) {
           const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
           const int nsc = (block_end - block_start + 1) * NR_NB_SC_PER_RB;
           const c16_t rot = frame_parms->symbol_rotation[0][symb_offset + l_symbol];
@@ -1124,7 +1124,7 @@ static void nr_pdsch_symbol_processing(void *arg)
                    block_end - block_start + 1,
                    txdataF_offset_per_symbol);
 
-        if (0 && gNB->phase_comp) { /* [k3] disabled: phy_procedures_nr_gNB_TX does ONE global apply_nr_rotation_TX */
+        if (gNB->phase_comp) {
           const int start_sc = get_block_start_sc(block_start, rel15->BWPStart, symbol_sz);
           c16_t *pdsch_sc = &txdataF[rdata->ant_to_map[ant]][txdataF_offset_per_symbol + start_sc];
           const c16_t rot = frame_parms->symbol_rotation[0][symb_offset + l_symbol];
