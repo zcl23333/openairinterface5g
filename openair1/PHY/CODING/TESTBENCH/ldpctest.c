@@ -28,7 +28,6 @@ static int regenerate_cb = 0;
 #define malloc16(x) memalign(32, x)
 #endif
 
-#define NR_LDPC_PROFILER_DETAIL
 ldpc_interface_t ldpc_orig, ldpc_toCompare;
 
 // 4-bit quantizer

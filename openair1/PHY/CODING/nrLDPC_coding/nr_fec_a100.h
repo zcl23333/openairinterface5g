@@ -108,18 +108,9 @@ static inline tpool_t *fec_a100_pool(void)
     n = (15 - c0) / 2 + 1;
 
   char params[64];
-  const char *lst = NULL;
-  if (lst && lst[0]) {
-    /* [dec-cores] explicit core list, e.g. "0,5,6,8,10": the X100 cores that used to
-     * decode inside the RX pool PLUS A100 cores (which get a near TCM bank pair;
-     * X100 threads fall back to the aligned heap because TCM is refused below cpu8).
-     * One pool, one pushTpool per slot, so the C code blocks spread over all of them. */
-    snprintf(params, sizeof params, "%s", lst);
-  } else {
-    int off = 0;
-    for (int i = 0; i < n; i++)
-      off += snprintf(params + off, sizeof params - off, i ? ",%d" : "%d", c0 + 2 * i);
-  }
+  int off = 0;
+  for (int i = 0; i < n; i++)
+    off += snprintf(params + off, sizeof params - off, i ? ",%d" : "%d", c0 + 2 * i);
   initTpool(params, &pool, false);
   fprintf(stderr,
           "[fec-a100-pool] %d decode worker(s) on cpu%s via tpool "
