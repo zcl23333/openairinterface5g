@@ -1,9 +1,6 @@
 # RISC-V（进迭时空 K3 pico-ITX）移植说明 —— 给使用本分支的人
 
-分支 `riscv-k3-port`。目标平台：**进迭时空 K3 pico-ITX**（Spacemit K3 pico-ITX，8 个 X100 核 + 8 个 A100 核），
-UE 为 OXGRF PCIe SDR。
-
-本文描述的内容**只在 `__riscv` 下编译生效**；x86/ARM 上保持上游原有行为（已用两个架构各编一次 `nr-softmodem` 验证）。
+分支 `riscv-k3-port`。目标平台：**进迭时空 K3 pico-ITX**（Spacemit K3 pico-ITX，8 个 X100 核 + 8 个 A100 核）。
 
 ## 1. 编译
 
@@ -40,13 +37,7 @@ OAI_USRP_WT_CORE=7 ./nr-softmodem -O ../../../targets/PROJECTS/GENERIC-NR-5GC/CO
 
 `OAI_USRP_WT_CORE` 在打开 USRP 时（**早于**配置文件解析）读取，因此不能放进 `k3_tuning`，请留在启动命令里。
 
-A100 译码池的核由 `k3_tuning.fec_a100_core0` 选（见第 4 节），从该核起**隔一个**取核（`8` → cpu8,10,12,14），因为每对 A100 核共用一对 TCM bank，只有近端 bank 快。也可用 `OAI_LDPC_DEC_CORES` 直接给显式核列表。
-
-banked TCM 本身没有单独开关：译码器在哪个 A100 核上跑，就从那个核的**近端 TCM bank 对**里取工作集；若跑在 X100 核（cpu < 8）或那对 bank 已被占用，就退回 128 字节对齐的堆缓冲。也就是说 TCM 恰好只在译码池启用时才用上。`fec_a100 = 4` 时运行中的 gNB 能看到一处 `/dev/tcm` 映射：
-
-```sh
-grep tcm /proc/$(pgrep -f 'nr-softmodem -O' | head -1)/maps
-```
+A100 译码池的核由 `k3_tuning.fec_a100_core0` 选（见第 4 节），从该核起**隔一个**取核（`8` → cpu8,10,12,14），因为每对 A100 核共用一对 TCM bank，只有近端 bank 快。
 
 ## 3. 每次开机后的主机设置
 

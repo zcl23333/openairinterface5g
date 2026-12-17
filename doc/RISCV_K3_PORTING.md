@@ -1,11 +1,7 @@
 # RISC-V (Spacemit K3 pico-ITX) port — notes for users of this branch
 
 Branch `riscv-k3-port`. Target: NR softmodem on a **Spacemit K3 pico-ITX** board
-(8x X100 cores + 8x A100 cores) with an OXGRF PCIe SDR as the UE.
-
-Everything described here is compiled in only for `__riscv`; on x86/ARM the stock
-upstream behaviour is unchanged (verified by building `nr-softmodem` on both
-architectures).
+(8x X100 cores + 8x A100 cores).
 
 ## 1. Build
 
@@ -56,18 +52,7 @@ command line.
 The A100 cores of the decode pool are selected with `k3_tuning.fec_a100_core0`
 (see section 4); the pool then takes **every other** core from there
 (`8` -> cpu8,10,12,14), because each pair of A100 cores shares one TCM bank pair
-and only the near bank is fast.  `OAI_LDPC_DEC_CORES` can be used instead to give
-an explicit list of decode cores.
-
-Banked TCM needs no switch of its own: the decoder takes its working set from the
-near TCM bank pair of whichever A100 core runs it, and falls back to a 128-byte
-aligned heap buffer when it runs on an X100 core (cpu < 8) or when that bank pair
-is already taken.  So the TCM is used exactly when the decode pool is enabled.  With
-`fec_a100 = 4` the running gNB shows one `/dev/tcm` mapping:
-
-```sh
-grep tcm /proc/$(pgrep -f 'nr-softmodem -O' | head -1)/maps
-```
+and only the near bank is fast.
 
 ## 3. Host setup after every boot
 
