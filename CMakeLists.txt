@@ -1049,6 +1049,10 @@ target_link_libraries(PHY_NR_COMMON PUBLIC UTIL)
 
 add_library(PHY_NR ${PHY_NR_SRC})
 target_link_libraries(PHY_NR nr_phy_common nr_common nr_fapi_p5 polar smallblock ds)
+add_library(nr_irx_loader ${OPENAIR1_DIR}/PHY/NR_TRANSPORT/nr_inner_rx_offload_load.c)
+target_include_directories(nr_irx_loader PRIVATE ${OPENAIR1_DIR}/PHY/nr_phy_common/inc)
+target_link_libraries(nr_irx_loader PRIVATE UTIL)
+target_link_libraries(PHY_NR nr_irx_loader)
 
 add_library(PHY_NR_NO_AVX_256 ${PHY_NR_SRC})
 target_link_libraries(PHY_NR_NO_AVX_256 nr_phy_common nr_common)

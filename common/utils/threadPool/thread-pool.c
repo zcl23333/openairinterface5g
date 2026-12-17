@@ -225,8 +225,8 @@ static void (*k3_tpool_thread_init_hook)(void) = NULL;
 void initNamedTpoolInit(char *params, tpool_t *pool, bool performanceMeas, char *name, void (*thread_init)(void))
 {
   k3_tpool_thread_init_hook = thread_init;
-  initNamedTpool(params, pool, performanceMeas, name);
-  (void)k3_tpool_thread_init_hook;
+  initNamedTpool(params, pool, performanceMeas, name); /* returns after the workers passed the barrier */
+  k3_tpool_thread_init_hook = NULL; /* only this pool's workers ran it */
 }
 
 void pushTpool_tag(tpool_t* tpool, task_t task, const char *tag)
@@ -366,6 +366,10 @@ static void* worker_thread(void* arg)
   not_q_t* q_arr = (not_q_t*)tpool->q_arr;
 
   init_not_q(&q_arr[idx], idx);
+  /* [k3] per-worker init (e.g. core_mem_thread_init): runs on this worker's own core,
+   * before initNamedTpoolInit() returns, only when that pool was created with a hook. */
+  if (k3_tpool_thread_init_hook)
+    k3_tpool_thread_init_hook();
   // Synchronize all threads
   pthread_barrier_wait(&tpool->barrier);
 

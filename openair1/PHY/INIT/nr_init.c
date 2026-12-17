@@ -3,6 +3,7 @@
  */
 
 #include "executables/softmodem-common.h"
+#include "PHY/nr_phy_common/inc/nr_inner_rx_offload.h"
 #include "executables/nr-softmodem-common.h"
 #include "common/utils/nr/nr_common.h"
 #include "common/ran_context.h"
@@ -145,6 +146,9 @@ void phy_init_nr_gNB(PHY_VARS_gNB *gNB)
 
   int ret_loader = load_nrLDPC_coding_interface(NULL, &gNB->nrLDPC_coding_interface, 16 * gNB->max_nb_pusch);
   AssertFatal(ret_loader == 0, "error loading LDPC library\n");
+  /* [inner-rx] load the optional inner-RX offload module (--loader.inner_rx.shlibversion _tcm);
+   * harmless no-op when no module is configured. */
+  load_nr_irx_interface(&gNB->irx, fp->N_RB_UL * NR_NB_SC_PER_RB, fp->nb_antennas_rx, min(gNB->max_nb_pusch, 8));
 
   init_DLSCH_struct(gNB);
 
