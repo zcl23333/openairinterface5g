@@ -410,8 +410,7 @@ static inline int encode_parity_check_part_orig(unsigned char *c,unsigned char *
  * c[i3*Zc + shift] on pass i2 it is really reading the original
  * c[i3*Zc + (shift + i2) % Zc]; and Zc rotations of a Zc-long block are the
  * identity, so the buffer must be left untouched.  Indexing modulo Zc
- * therefore gives byte-identical parity for every lifting size.
- * Verified at run time by OAI_ENC_PARITY_SELFTEST=1. */
+ * therefore gives byte-identical parity for every lifting size. */
 static inline int encode_parity_check_part_idx(unsigned char *c,
                                                unsigned char *d,
                                                short BG,

@@ -327,28 +327,6 @@ static inline void nrLDPC_llr2bit(uint8_t* out, int8_t* llrOut, uint16_t numLLR)
 }
 
 /**
-   \brief Scalar reference of the NR bit packing (bit7=a[8i] ... bit0=a[8i+7]).
-   Used by OAI_LDPC_BITPACK=verify to cross-check the vector path.
-*/
-static inline void nrLDPC_llr2bitPacked_ref(uint8_t* out, const int8_t* llrOut, uint16_t numLLR)
-{
-  const uint32_t nbytes = numLLR >> 3;
-  for (uint32_t i = 0; i < nbytes; i++) {
-    uint8_t b = 0;
-    for (int k = 0; k < 8; k++)
-      b = (uint8_t)(b | (uint8_t)((llrOut[(size_t)i * 8 + k] < 0) << (7 - k)));
-    out[i] = b;
-  }
-  const uint32_t mr = numLLR & 7;
-  if (mr) {
-    uint8_t b = 0;
-    for (uint32_t k = 0; k < mr; k++)
-      b = (uint8_t)(b | (uint8_t)((llrOut[(size_t)nbytes * 8 + k] < 0) << (7 - k)));
-    out[nbytes] = b;
-  }
-}
-
-/**
    \brief Performs hard-decision on output LLRs and packs the output byte-aligned per TS 38.321 Section 6.1.1.
    OUT byte i: bit7=a[8i], bit6=a[8i+1], ..., bit0=a[8i+7]
    \param out   Output buffer (packed bits)
@@ -368,15 +346,9 @@ static inline void nrLDPC_llr2bitPacked(uint8_t* out, int8_t* llrOut, uint16_t n
    * flooding decode (OAI's own llr2bit profiler: 132.4 us mean, 173.1 us max).
    * vsm stores mask bit k of element 8m+k into bit k of byte m (LSB first) and
    * TS 38.212 wants bit 7-... so reversing each byte's bits is equivalent to
-   * the shuffle.  Measured cost of this path: ~7 us.
-   * OAI_LDPC_BITPACK=0 restores the vrgather path, =verify checks both agree. */
+   * the shuffle.  Measured cost of this path: ~7 us. */
   {
-    static int mode = -1;
-    if (mode < 0) {
-      const char *e = getenv("OAI_LDPC_BITPACK");
-      mode = (e && e[0] == '0') ? 0 : (e && e[0] == 'v') ? 2 : 1;
-    }
-    if (mode && !(numLLR & 7)) {
+    if (!(numLLR & 7)) {
       /* byte bit-reversal table, built once (idempotent, so the unsynchronised
        * init is harmless) */
       static uint8_t brev[256];
@@ -394,8 +366,7 @@ static inline void nrLDPC_llr2bitPacked(uint8_t* out, int8_t* llrOut, uint16_t n
        * regardless of vl (report §8.7), so the narrow e8m1 loop above issues
        * 66 vsm's for a Z=384 codeword (8448 bits) = ~9 us.  Going to e8m8 (1024
        * LLRs per chunk) needs 9 vsm's instead of 66.  Bit order is unaffected:
-       * vsm stores mask bit k of element 8m+k into bit k of byte m for any vl.
-       * OAI_LDPC_BITPACK=verify cross-checks against the scalar reference. */
+       * vsm stores mask bit k of element 8m+k into bit k of byte m for any vl. */
       while (done < numLLR) {
         size_t vl = __riscv_vsetvl_e8m8(numLLR - done);
         vint8m8_t v = __riscv_vle8_v_i8m8(llrOut + done, vl);
@@ -406,15 +377,6 @@ static inline void nrLDPC_llr2bitPacked(uint8_t* out, int8_t* llrOut, uint16_t n
           o[i] = brev[o[i]];
         o += nb;
         done += (uint32_t)vl;
-      }
-      if (mode == 1)
-        return;
-      /* mode == 2: fall through and also run the reference path for a check */
-      static __thread uint8_t ref[4096];
-      if (numLLR / 8 <= (uint16_t)sizeof(ref)) {
-        nrLDPC_llr2bitPacked_ref(ref, llrOut, numLLR);
-        if (memcmp(ref, out, numLLR / 8) != 0)
-          fprintf(stderr, "[bitpack] MISMATCH vs reference for numLLR=%u\n", numLLR);
       }
       return;
     }

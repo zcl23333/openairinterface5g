@@ -4235,13 +4235,11 @@ void nr_qam256_llr_2layer_lbest_q15_simd16(c16_t *stream0_in,
 
 #if defined(NR_LBEST_F16)
 // CPUs with FP16 vector arithmetic (ARMv8.2 FP16, AVX512-FP16): the FP16 seed-centred L-best / full ML replaces the
-// fp32 and int16 kernels, at the fp32 quality for less than the int16 cost (OAI_LBEST_F16=0 keeps them, e.g. for
-// comparisons)
+// fp32 and int16 kernels, at the fp32 quality for less than the int16 cost
 static bool nr_lbest_f16(void)
 {
   static int on = -1;
   if (on < 0) {
-    const char *e = getenv("OAI_LBEST_F16");
 #if defined(__aarch64__)
     const bool cpu = getauxval(AT_HWCAP) & HWCAP_ASIMDHP;
 #elif defined(__riscv)
@@ -4253,7 +4251,7 @@ static bool nr_lbest_f16(void)
 #else
     const bool cpu = __builtin_cpu_supports("avx512fp16");
 #endif
-    on = cpu && !(e && atoi(e) == 0);
+    on = cpu;
   }
   return on;
 }

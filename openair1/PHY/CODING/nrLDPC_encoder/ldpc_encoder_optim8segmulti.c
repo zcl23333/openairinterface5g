@@ -75,8 +75,6 @@ int LDPCencoder(uint8_t **input, uint8_t *output, encoder_implemparams_t *impp)
   unsigned int i_byte = 0;
 
 #if defined(__riscv_vector)
-  /* [ldpc-unpack-rvv] runtime switch for A/B (default: use the RVV path) */
-  if (!getenv("OAI_ENC_UNPACK_SCALAR") || !atoi(getenv("OAI_ENC_UNPACK_SCALAR")))
   /* [ldpc-unpack-rvv] input unpacking is a bit-matrix transpose of 8 bit streams:
    *   bit s of cc[k] = bit k of segment (macro_segment+s), MSB-first inside a byte,
    *   bit-for-bit equivalent to the scalar tail loop 128>>(i&7).
@@ -207,43 +205,6 @@ int LDPCencoder(uint8_t **input, uint8_t *output, encoder_implemparams_t *impp)
 
   if(impp->tinput != NULL) stop_meas(impp->tinput);
 
-  /* [enc-fix] cc_par is what the parity stage gets; by default it is cc itself,
-   * OAI_ENC_PC_COPY=1 hands it a private copy (isolates input-mutating parity
-   * backends).  OAI_ENC_CHECK/REPAIR validate the unpack BEFORE the parity. */
-  unsigned char *cc_par = cc;
-  {
-    const char *ck = getenv("OAI_ENC_CHECK");
-    const char *rp = getenv("OAI_ENC_REPAIR");
-    const char *cp = getenv("OAI_ENC_PC_COPY");
-    if ((ck && atoi(ck)) || (rp && atoi(rp))) {
-      int bad = 0, first = -1;
-      for (unsigned int k = 0; k < block_length; k++) {
-        unsigned char want = 0;
-        for (int j = macro_segment; j < macro_segment_end; j++) {
-          unsigned char t2 = (input[j][k / 8] & (128 >> (k & 7))) >> (7 - (k & 7));
-          want = (unsigned char)(want | (t2 << (j - macro_segment)));
-        }
-        if (cc[k] != want) {
-          if (first < 0)
-            first = (int)k;
-          bad++;
-          if (rp && atoi(rp))
-            cc[k] = want;
-        }
-      }
-      printf("[enc-check] PRE  cc mismatches=%d first=%d (bl=%u repair=%d)\n", bad, first,
-             block_length, (rp && atoi(rp)) ? 1 : 0);
-      fflush(stdout);
-    }
-    if (cp && atoi(cp)) {
-      unsigned char *tmp = (unsigned char *)malloc(block_length);
-      if (tmp) {
-        memcpy(tmp, cc, block_length);
-        cc_par = tmp;
-      }
-    }
-  }
-
   /* The vectorised parity backend is valid for every lifting size (it is already used
    * at Zc=88, which is not a multiple of 16); the 176/72 cliff only decides whether the
    * O(Kb*Zc^2) reference backend runs, and that one costs 1-6 ms per code block versus
@@ -266,84 +227,16 @@ int LDPCencoder(uint8_t **input, uint8_t *output, encoder_implemparams_t *impp)
      * requirement is added; block_length-2*Zc is a multiple of 16 when Zc is. */
     DevAssert((block_length - 2 * Zc) % 16 == 0);
     if(impp->tparity != NULL) start_meas(impp->tparity);
-    encode_parity_check_part_optim(cc_par, dpar, BG, Zc, simd_size, ncols, impp->tinput_memcpy);
+    encode_parity_check_part_optim(cc, dpar, BG, Zc, simd_size, ncols, impp->tinput_memcpy);
     if(impp->tparity != NULL) stop_meas(impp->tparity);
   } else {
-    if (encode_parity_check_part_idx(cc_par, dpar, BG, Zc, Kb, block_length) != 0) {
+    if (encode_parity_check_part_idx(cc, dpar, BG, Zc, Kb, block_length) != 0) {
       printf("Problem with encoder\n");
       return(-1);
     }
   }
-  /* [enc-parity-selftest] OAI_ENC_PARITY_SELFTEST=1: recompute the parity
-   * with the original reference implementation on this very input and
-   * memcmp() it against what the production path just produced. */
-  {
-    static int parity_selftest = -1;
-    if (parity_selftest < 0)
-      parity_selftest = getenv("OAI_ENC_PARITY_SELFTEST") ? 1 : 0;
-    if (parity_selftest) {
-      const int st_nrows = (BG == 1) ? 46 : 42;
-      const int st_rate = (BG == 1) ? 3 : 5;
-      const int st_nopunc = (int)((st_nrows - 2) * Zc + block_length - block_length * st_rate) / Zc;
-      const size_t st_bytes = (size_t)(st_nrows - st_nopunc) * Zc;
-      unsigned char *ref_d = malloc(48 * 384);
-      unsigned char *cct = malloc(24 * 384);
-      int bad = -1;
-      if (ref_d != NULL && cct != NULL) {
-        memset(ref_d, 0, st_bytes);
-        memcpy(cct, cc_par, block_length);
-        encode_parity_check_part_orig(cct, ref_d, BG, Zc, Kb, block_length);
-        bad = memcmp(ref_d, dpar, st_bytes) ? 1 : 0;
-      }
-      static unsigned long long st_calls, st_bad;
-      static struct timespec st_t0;
-      struct timespec st_now;
-      st_calls++;
-      st_bad += (bad > 0);
-      clock_gettime(CLOCK_MONOTONIC, &st_now);
-      if (st_t0.tv_sec == 0) {
-        st_t0 = st_now;
-      } else if (st_now.tv_sec > st_t0.tv_sec) {
-        fprintf(stderr,
-                "[enc-parity-selftest] BG%d Zc%-3d Kb%-2d calls=%llu mismatch=%llu\n",
-                BG, Zc, Kb, st_calls, st_bad);
-        st_calls = st_bad = 0;
-        st_t0 = st_now;
-      }
-      free(ref_d);
-      free(cct);
-    }
-  }
   if (impp->toutput != NULL)
     start_meas(impp->toutput);
-  /* [enc-check] verify (and optionally repair) the unpacked input against the
-   * scalar reference semantics: bit (j-macro_segment) of cc[k] ==
-   * ((input[j][k/8] & (128>>(k&7))) >> (7-(k&7))) */
-  {
-    const char *ck = getenv("OAI_ENC_CHECK");
-    const char *rp = getenv("OAI_ENC_REPAIR");
-    if ((ck && atoi(ck)) || (rp && atoi(rp))) {
-      int bad = 0, first = -1;
-      for (unsigned int k = 0; k < block_length; k++) {
-        unsigned char want = 0;
-        for (int j = macro_segment; j < macro_segment_end; j++) {
-          unsigned char temp = (input[j][k / 8] & (128 >> (k & 7))) >> (7 - (k & 7));
-          want = (unsigned char)(want | (temp << (j - macro_segment)));
-        }
-        if (cc[k] != want) {
-          if (first < 0)
-            first = (int)k;
-          bad++;
-          if (rp && atoi(rp))
-            cc[k] = want;
-        }
-      }
-      printf("[enc-check] POST cc mismatches=%d first=%d (block_length=%u seg %u..%u) repair=%d\n",
-             bad, first, block_length, macro_segment, macro_segment_end,
-             (rp && atoi(rp)) ? 1 : 0);
-      fflush(stdout);
-    }
-  }
   memcpy(output,&cc[2*Zc],(block_length-(2*Zc)));
   /* parity already in place, see dpar above */
   if (impp->toutput != NULL)

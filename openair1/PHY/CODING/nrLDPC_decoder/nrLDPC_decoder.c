@@ -55,9 +55,17 @@ static inline uint32_t nrLDPC_decoder_core(int8_t* p_llr,
 /* [k3-simplify] There is no separate storage switch any more: nrLDPC_tcm_base() hands
  * out banked TCM exactly when the A100 decode pool is enabled, otherwise the aligned
  * heap slab is used.  Kept as a stub so the call sites stay readable. */
+/* [tcm-decode] ... and that is what this returns: 1, i.e. the flooding working set
+ * (4 x 316 x 384 B + 2 x 27008 B = 526.75 KiB at Z=384) really is placed in the
+ * pair's TCM banks.  It must be 1 for the placement below to be compiled in at all:
+ * with 0 the branch is dead and the compiler drops the whole block, so the buffers
+ * stayed on the stack (a `strings nr-softmodem libldpc.so | grep ldpc-tcm` returned
+ * nothing while it was 0).  nrLDPC_tcm_slab() still decides per thread: TCM is
+ * refused below cpu 8 and above the 544 KiB main region (nrLDPC_tcm.h), which leaves
+ * the tail of the same banks to core_mem.c / the inner-RX workers. */
 static inline int nrLDPC_flood_tcm_mode(void)
 {
-  return 0;
+  return 1;
 }
 
 int32_t LDPCinit()
@@ -85,13 +93,12 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params* p_decParams,
 
   // Launch LDPC decoder core for one segment
   int numIter;
-  /* [dbg-off] the uldec-core-probe print block has been removed */
-    numIter = nrLDPC_decoder_core(p_llr, p_out, numLLR, p_lut, p_decParams, p_profiler, ab);
+  numIter = nrLDPC_decoder_core(p_llr, p_out, numLLR, p_lut, p_decParams, p_profiler, ab);
   if (numIter >= p_decParams->numMaxIter) {
     LOG_D(PHY, "set abort: %d, %d\n", numIter, p_decParams->numMaxIter);
     set_abort(ab, true);
   }
-    return numIter;
+  return numIter;
 }
 
 /**

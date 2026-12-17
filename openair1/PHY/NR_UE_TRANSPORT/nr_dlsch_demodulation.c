@@ -778,16 +778,6 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   // Controlled by ue->do_ml (set via -E flag in dlsim, or ue->do_ml in the UE struct).
   // When false (default), MMSE equalization is used for all configurations.
   bool do_ml = ue->do_ml;
-  // ANALYSIS gate (OAI_LBEST): route 2-layer 256QAM (Qm=8) to the float L-best ML kernel
-  // (nr_compute_ML_llr case 8) instead of the MMSE+single-layer fallback. Off by default.
-  static int lbest_gate = -1;
-  if (lbest_gate < 0) {
-    const char *e = getenv("OAI_LBEST");
-    lbest_gate = e ? atoi(e) : 0;
-  }
-  const bool ml256 = do_ml && lbest_gate;
-  const bool ml3 = do_ml && lbest_gate && nl == 3; // 3-layer hybrid ML (gated)
-
   // Reinterpret flat dl_ch_estimates_ext as [nl][nbRx][rx_size_symbol]
   c16_t(*chFext)[nbRx][rx_size_symbol] = (void *)dl_ch_estimates_ext;
 
@@ -820,9 +810,7 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   uint8_t pilots = (dlsch_config->dlDmrsSymbPos >> symbol) & 1;
   uint8_t config_type = dlsch_config->dmrsConfigType;
 
-  const bool need_rho =
-      do_ml ? ((nl == 2 && (dlsch_config->cw_info->qamModOrder <= 6 || (dlsch_config->cw_info->qamModOrder == 8 && ml256))) || ml3)
-            : false;
+  const bool need_rho = do_ml ? (nl == 2 && dlsch_config->cw_info->qamModOrder <= 6) : false;
 
   //----------------------------------------------------------
   //--------------------- RBs extraction ---------------------
@@ -951,18 +939,13 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     }
     // Output shift: half channel energy (log2|h|^2/2) + MRC antenna gain.
     // Single-layer adds +1 guard bit (raw peak); multi-layer uses median so no guard needed.
-    // ML branch offset (empirical -2) tunable via OAI_ML_MAXH_OFF for the hotness sweep.
-    static int ml_maxh_off = -100;
-    if (ml_maxh_off == -100) {
-      const char *e = getenv("OAI_ML_MAXH_OFF");
-      ml_maxh_off = e ? atoi(e) : -2;
-    }
+    // ML branch offset (empirical -2).
     if (nl == 1)
       *log2_maxh = (log2_approx(avgs) >> 1) + 1 + log2_approx(nbRx >> 1);
     else if (!do_ml)
       *log2_maxh = (log2_approx(avgs) >> 1) + log2_approx(nbRx >> 1);
     else
-      *log2_maxh = (log2_approx(avgs) >> 1) + ml_maxh_off + log2_approx(nbRx >> 1);
+      *log2_maxh = (log2_approx(avgs) >> 1) - 2 + log2_approx(nbRx >> 1);
 
     LOG_D(PHY, "[DLSCH] AbsSubframe %d.%d log2_maxh = %d (%d)\n", frame % 1024, nr_slot_rx, *log2_maxh, avgs);
 #if T_TRACER
@@ -1037,7 +1020,7 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
   if (nb_re_pdsch) {
     const uint8_t qamModOrder = dlsch->cw_info.qamModOrder;
 
-    if ((nl > 2 && !ml3) || (nl == 2 && !do_ml)) {
+    if (nl > 2 || (nl == 2 && !do_ml)) {
       nr_dlsch_mmse(pdsch_buf_size_max,
                     rx_size_symbol,
                     nbRx,
@@ -1051,7 +1034,7 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                     *log2_maxh,
                     nb_re_pdsch,
                     nvar);
-    } else if ((nl == 2) && (qamModOrder > 6) && do_ml && !ml256) {
+    } else if ((nl == 2) && (qamModOrder > 6) && do_ml) {
       nr_mmse_2layers(p_rxComp,
                       rx_size_symbol,
                       pdsch_buf_size_max,
@@ -1129,8 +1112,8 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
     const uint8_t qamModOrder = dlsch->cw_info.qamModOrder;
     start_meas_nr_ue_phy(ue, DLSCH_LLR_STATS);
     for (int llr_sym = startSymbIdx; llr_sym < startSymbIdx + nbSymb; llr_sym++) {
-      if (nl == 2 && do_ml && (qamModOrder <= 6 || (qamModOrder == 8 && ml256))) {
-        // 2-layer QPSK/16QAM/64QAM (and 256QAM under the OAI_LBEST analysis gate):
+      if (nl == 2 && do_ml && qamModOrder <= 6) {
+        // 2-layer QPSK/16QAM/64QAM:
         // joint ML-LLR using inter-layer Tx correlation
         // rho_dl[llr_sym] is laid out as [nl*nl][rx_size_symbol]:
         // index 1 = rho[0][1], index nl (=2) = rho[1][0]
@@ -1144,52 +1127,6 @@ int nr_rx_pdsch(PHY_VARS_NR_UE *ue,
                           rho_dl[llr_sym][nl],
                           dl_valid_re[llr_sym],
                           qamModOrder);
-      } else if (ml3) {
-        // 3-layer hybrid ML (gated, float reference). For each target layer t, project the
-        // most-orthogonal nuisance + Schur-deflate, then 2-layer conditional-slice on the kept
-        // pair. rho_dl[llr_sym] is [nl*nl][rx]: rho[i][j] at index i*nl+j (= h_i^H h_j).
-        // OAI_LBEST3=2 -> exact full-ML reference instead of the hybrid; OAI_LBEST_L3 -> L.
-        static int mode3 = -1, L3 = 256;
-        if (mode3 < 0) {
-          const char *e = getenv("OAI_LBEST3");
-          mode3 = e ? atoi(e) : 1;
-          const char *el = getenv("OAI_LBEST_L3");
-          L3 = el ? atoi(el) : 256;
-        }
-        for (int t = 0; t < 3; t++) {
-          const int n1 = (t + 1) % 3, n2 = (t + 2) % 3;
-          c16_t *r_tn1 = rho_dl[llr_sym][t * nl + n1];
-          c16_t *r_tn2 = rho_dl[llr_sym][t * nl + n2];
-          c16_t *r_n1n2 = rho_dl[llr_sym][n1 * nl + n2];
-          if (mode3 == 2)
-            nr_qam_llr_3layer_ml(rxdataF_comp[llr_sym][t],
-                                 rxdataF_comp[llr_sym][n1],
-                                 rxdataF_comp[llr_sym][n2],
-                                 dl_ch_mag[llr_sym][t],
-                                 dl_ch_mag[llr_sym][n1],
-                                 dl_ch_mag[llr_sym][n2],
-                                 r_tn1,
-                                 r_tn2,
-                                 r_n1n2,
-                                 layer_llr[llr_sym][t],
-                                 dl_valid_re[llr_sym],
-                                 qamModOrder);
-          else
-            nr_qam_llr_3layer_hybrid(rxdataF_comp[llr_sym][t],
-                                     rxdataF_comp[llr_sym][n1],
-                                     rxdataF_comp[llr_sym][n2],
-                                     dl_ch_mag[llr_sym][t],
-                                     dl_ch_mag[llr_sym][n1],
-                                     dl_ch_mag[llr_sym][n2],
-                                     r_tn1,
-                                     r_tn2,
-                                     r_n1n2,
-                                     layer_llr[llr_sym][t],
-                                     dl_valid_re[llr_sym],
-                                     qamModOrder,
-                                     L3,
-                                     0.0f);
-        }
       } else {
         nr_dlsch_llr(dlsch,
                      dl_valid_re[llr_sym],

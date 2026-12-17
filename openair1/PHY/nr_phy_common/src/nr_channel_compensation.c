@@ -458,28 +458,18 @@ void nr_channel_compensation(uint32_t buffer_length,
 #if defined(SIMDE_ARM_NEON_A64V8_NATIVE) || defined(__aarch64__)
 #define NR_COMP_W128_ONLY
 #endif
-#ifndef NR_COMP_W128_ONLY
-#define NRLB_W 256
-#include "nr_lbest_simd_width.h"
-#include "nr_inner_rx_1layer_simd.c.inc"
-#include "nr_inner_rx_2layer_ml_simd.c.inc"
-#undef NRLB_W
-#endif
+#ifdef NR_COMP_W128_ONLY
 #define NRLB_W 128
 #include "nr_lbest_simd_width.h"
 #include "nr_inner_rx_1layer_simd.c.inc"
 #include "nr_inner_rx_2layer_ml_simd.c.inc"
 #undef NRLB_W
-
-#ifndef NR_COMP_W128_ONLY
-// x86 width selection (cached): 1 = w128 (SSE->NEON regression path, OAI_COMP_W128), 0 = w256 (default).
-static int nr_comp_simd_width_mode(void)
-{
-  static int m = -1;
-  if (m < 0)
-    m = getenv("OAI_COMP_W128") ? 1 : 0;
-  return m;
-}
+#else
+#define NRLB_W 256
+#include "nr_lbest_simd_width.h"
+#include "nr_inner_rx_1layer_simd.c.inc"
+#include "nr_inner_rx_2layer_ml_simd.c.inc"
+#undef NRLB_W
 #endif
 
 /* Fused single-layer inner RX: MRC channel compensation + per-RE LLR, TILED so the compensated
@@ -502,10 +492,7 @@ void nr_inner_rx_1layer(uint32_t length,
 #ifdef NR_COMP_W128_ONLY
   nr_inner_rx_1layer_w128(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, output_shift, llr, scramble);
 #else
-  if (nr_comp_simd_width_mode() == 1)
-    nr_inner_rx_1layer_w128(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, output_shift, llr, scramble);
-  else
-    nr_inner_rx_1layer_w256(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, output_shift, llr, scramble);
+  nr_inner_rx_1layer_w256(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, output_shift, llr, scramble);
 #endif
 }
 
@@ -534,10 +521,7 @@ void nr_inner_rx_2layer_ml(uint32_t length,
 #ifdef NR_COMP_W128_ONLY
   nr_inner_rx_2layer_ml_w128(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, lbest, lambda, output_shift, llr0, llr1, llr_cw, scramble);
 #else
-  if (nr_comp_simd_width_mode() == 1)
-    nr_inner_rx_2layer_ml_w128(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, lbest, lambda, output_shift, llr0, llr1, llr_cw, scramble);
-  else
-    nr_inner_rx_2layer_ml_w256(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, lbest, lambda, output_shift, llr0, llr1, llr_cw, scramble);
+  nr_inner_rx_2layer_ml_w256(length, buffer_length, nb_rx_ant, rxFext, chFext, cpe, mod_order, lbest, lambda, output_shift, llr0, llr1, llr_cw, scramble);
 #endif
 }
 

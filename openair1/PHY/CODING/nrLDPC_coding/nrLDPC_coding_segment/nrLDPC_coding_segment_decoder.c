@@ -302,7 +302,6 @@ static void nr_process_decode_segment(void *arg)
               tot);
     }
   }
-  /* [dbg-off] uldec-prof print block removed */
 
   // Task completed
   completed_task_ans(rdata->ans);

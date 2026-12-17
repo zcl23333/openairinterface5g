@@ -30,9 +30,7 @@
 #include "time_meas.h"          /* time_stats_t / start_meas / reset_meas; used to be included only at line 531, too late */
 #define STK_TICKS_PER_US 24.0   /* on this board rdtsc_oai()=rdtime at 24 MHz (get_cpu_freq_GHz prints 0.024001) */
 static __thread time_stats_t stk_ph[8][6];   /* __thread: each FEP task keeps its own, no conf change needed */
-/* [dbg-off] unused: static __thread long stk_ph_calls; */
 static __thread time_stats_t stk_ph3[3];
-/* [dbg-off] unused: static __thread long stk_ph3_calls; */
 
 /* ===================================================================
  * RVV DFT primitives. Each is byte-exact with the SIMDe kernel it
@@ -426,8 +424,6 @@ static void stk_run(int N, const int16_t *in16, int16_t *out16, int scale, int f
   start_meas(&stk_ph[si][3]); (void)0;                             stop_meas(&stk_ph[si][3]);
   start_meas(&stk_ph[si][4]); r = stk_subfft(pl, dir, 1, s, sh, T, A, N2, N1);         stop_meas(&stk_ph[si][4]);
   start_meas(&stk_ph[si][5]); memcpy(out16, r, sizeof(int16_t) * 2 * N);               stop_meas(&stk_ph[si][5]);
-
-  /* [dbg-off] the dft-phase dump block has been removed */
 }
 static const stk_r2plan_t *stk_get_r2(int N)
 {
@@ -573,8 +569,6 @@ static __attribute__((noinline)) void stk_run3(int N, const int16_t *in16, int16
     r += (int)vl;
   }
   stop_meas(&stk_ph3[2]);
-
-  /* [dbg-off] the r3-phase dump block has been removed */
 }
 #endif /* __riscv_vector */
 

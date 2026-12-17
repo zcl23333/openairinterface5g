@@ -145,16 +145,6 @@ one_measurement_t test_ldpc(short max_iterations,
   // reset_meas(&decoder_profiler.total);
 
   // determine number of bits in codeword
-  /* [bg-override] OAI_LDPCTEST_BG=1 forces BG1 (Kb=22, 46 rows) so a BG1 Z
-   * sweep can be run below K'=3840, which upstream would map to BG2. */
-  {
-    const char *ebg = getenv("OAI_LDPCTEST_BG");
-    if (ebg && atoi(ebg) == 1) {
-      BG = 1;
-      Kb = 22;
-      nrows = 46;
-    }
-  }
   if (Kprime > 3840) {
     BG = 1;
     Kb = 22;
@@ -174,14 +164,6 @@ one_measurement_t test_ldpc(short max_iterations,
       Kb = 6;
   }
 
-  {
-    const char *ebg2 = getenv("OAI_LDPCTEST_BG");
-    if (ebg2 && atoi(ebg2) == 1) {
-      BG = 1;
-      Kb = 22;
-      nrows = 46;
-    }
-  }
   bool error = false;
   switch (nom_rate) {
     case 1:
