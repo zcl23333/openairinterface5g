@@ -914,9 +914,6 @@ bool update_bler_stats(const NR_bler_options_t *bler_options,
   bler_stats->wnd = bler_window; /* [olla4] instantaneous window BLER */
   la_tune_refresh();
 
-  if (NULL)
-    printf("[bler-dbg] frame=%d sched=%d retx=%d wnd=%.4f avg=%.4f\n",
-           frame, num_dl_sched, num_dl_retx, bler_window, bler_stats->bler);
   bler_stats->last_frame = frame;
   bler_stats->last_num_sched = num_dl_sched;
   memcpy(bler_stats->rounds, stats->rounds, sizeof(stats->rounds));

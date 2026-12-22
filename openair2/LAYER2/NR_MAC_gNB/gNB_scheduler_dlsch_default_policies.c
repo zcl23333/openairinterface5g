@@ -202,19 +202,6 @@ static int olla_select_mcs(const nr_dl_candidate_t *cand, const NR_bler_options_
       /* [olla2] single target, no dead band: ALWAYS climb back unless above
        * target, so the equilibrium is the highest usable MCS (report 53.3). */
       const float target = (tgt_knob > 0.0f) ? tgt_knob : 0.5f * (bo->lower + bo->upper);
-      /* [olla2] 1 Hz visibility so a target sweep can be segmented */
-      {
-        static struct timespec o2_t0;
-        struct timespec o2_now;
-        clock_gettime(CLOCK_MONOTONIC, &o2_now);
-        if (o2_t0.tv_sec == 0 || o2_now.tv_sec > o2_t0.tv_sec) {
-          o2_t0 = o2_now;
-          fprintf(stderr,
-                  "[olla2] target=%.3f backoff=%d anchor=%d mcs=%d bler=%.4f wnd=%.4f\n",
-                  target, backoff[idx], anchor, anchor - backoff[idx], cand->bler,
-                  cand->UE->UE_sched_ctrl.dl_bler_stats.wnd);
-        }
-      }
       /* [olla4] back off only on a real window spike, recover on the filtered
        * value (and twice as fast when well below target) -> no integrator
        * windup after a transient. */
@@ -281,11 +268,6 @@ void nr_dl_mcs_select_default(const gNB_MAC_INST *mac, nr_dl_candidate_t *candid
         mcs = g_la_dl_max_mcs;
     }
     cand->sched_pdsch.mcs = mcs;
-    if (NULL)
-      printf("[mcs-sel-dbg] retx=%d bler_updated=%d current=%d cand_max=%d bo_max=%d bo_min=%d"
-             " bler=%.4f sched=%d -> mcs=%d\n",
-             cand->is_retx, cand->bler_updated, cand->current_mcs, cand->max_mcs,
-             bo->max_mcs, bo->min_mcs, cand->bler, cand->last_num_sched, mcs);
     /* Persist for all candidates — BLER-based MCS ramps even for UEs the
      * policy rejects this slot (failed CCE, no free RBs, etc.). */
     if (!cand->is_retx)

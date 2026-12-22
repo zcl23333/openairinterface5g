@@ -254,11 +254,6 @@ void nr_csi_meas_reporting(int Mod_idP,frame_t frame, slot_t slot)
       curr_pucch->ul_slot = sched_slot;
       curr_pucch->resource_indicator = res_index;
       curr_pucch->csi_bits += nr_get_csi_bitlen(&UE->csi_report_template[csi_report_id]);
-      if (NULL)
-        printf("[csi-dbg] alloc report#%d csi_bitlen=%d csi_bits_total=%d\n",
-               csi_report_id,
-               nr_get_csi_bitlen(&UE->csi_report_template[csi_report_id]),
-               curr_pucch->csi_bits);
       curr_pucch->active = true;
 
       int bwp_start = ul_bwp->BWPStart;
@@ -661,11 +656,6 @@ static void evaluate_cqi_report(uint8_t *payload,
   int cqi_bitlen = csi_report->csi_meas_bitlen.cqi_bitlen[ri];
 
   uint8_t temp_cqi = pickandreverse_bits(payload, 4, cumul_bits);
-  /* [csi-dbg] */
-  if (NULL)
-    printf("[csi-dbg] cqi_rep payload=%02x%02x%02x%02x cumul_bits=%d cqi_bitlen=%d temp_cqi=%d ri=%d cqiTable=%d mcsTable=%d\n",
-           payload ? payload[0] : 0, payload ? payload[1] : 0, payload ? payload[2] : 0, payload ? payload[3] : 0,
-           cumul_bits, cqi_bitlen, temp_cqi, ri, cqi_Table, UE->current_DL_BWP.mcsTableIdx);
 
   DevAssert(temp_cqi >= 0 && temp_cqi <= 15);  // binX: value is 0-indexed, so it uses temp_cqi below
   DevAssert(ri >= 0 && ri <= 7);               // binY: value is 0-indexed, so it used ri below
@@ -691,9 +681,6 @@ static void evaluate_cqi_report(uint8_t *payload,
   sched_ctrl->dl_max_mcs = get_mcs_from_cqi(mcs_table, cqi_Table, cqi_idx);
 
   LOG_D(MAC, "Reported CQI = %d, dl_max_mcs %d\n", temp_cqi, sched_ctrl->dl_max_mcs);
-  if (NULL)
-    printf("[csi-dbg] -> wb_cqi_1tb=%d cqi_idx=%d dl_max_mcs=%d\n",
-           sched_ctrl->CSI_report.cri_ri_li_pmi_cqi_report.wb_cqi_1tb, cqi_idx, sched_ctrl->dl_max_mcs);
 }
 
 static uint8_t evaluate_pmi_report(uint8_t *payload,
@@ -759,13 +746,6 @@ static void extract_pucch_csi_report(NR_CSI_MeasConfig_t *csi_MeasConfig,
   /** From Table 6.3.1.1.2-3: RI, LI, CQI, and CRI of codebookType=typeI-SinglePanel */
   uint8_t *payload = uci_pdu->csi_part1.csi_part1_payload;
   uint16_t bitlen = uci_pdu->csi_part1.csi_part1_bit_len;
-  if (NULL)
-    printf("[csi-dbg2] ENTER ue=%04x csi_part1_bit_len=%d ncfg=%d\n",
-           UE->rnti,
-           bitlen,
-           csi_MeasConfig->csi_ReportConfigToAddModList
-               ? csi_MeasConfig->csi_ReportConfigToAddModList->list.count
-               : -1);
   NR_CSI_ReportConfig__reportQuantity_PR reportQuantity_type = NR_CSI_ReportConfig__reportQuantity_PR_NOTHING;
   NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR reportQuantity_type_r16 =
       NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_NOTHING;
@@ -795,10 +775,6 @@ static void extract_pucch_csi_report(NR_CSI_MeasConfig_t *csi_MeasConfig,
     if ((n_slots_frame*frame + slot - offset)%period == 0) {
       reportQuantity_type = csi_report->reportQuantity_type;
       reportQuantity_type_r16 = csi_report->reportQuantity_type_r16;
-      if (NULL)
-        printf("[csi-dbg2] HIT id=%d rq=%d rq16=%d period=%d (rq==0/NOTHING => the RRC"
-               " CSI config never filled the enum)\n",
-               csi_report_id, reportQuantity_type, reportQuantity_type_r16, period);
       LOG_D(MAC, "SFN/SF:%d/%d reportQuantity type = %d, type_r16 = %d\n", frame, slot, reportQuantity_type, reportQuantity_type_r16);
       if (reportQuantity_type_r16 == NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_cri_SINR_r16
           || reportQuantity_type_r16 == NR_CSI_ReportConfig__ext2__reportQuantity_r16_PR_ssb_Index_SINR_r16) {
