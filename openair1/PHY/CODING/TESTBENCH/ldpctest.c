@@ -30,6 +30,13 @@ static int regenerate_cb = 0;
 
 ldpc_interface_t ldpc_orig, ldpc_toCompare;
 
+/* [ldpctest-grid] explicit base graph / lifting size, for measurements at a
+ * (BG, Zc) the Kprime-driven defaults cannot reach: ldpctest picks BG1 only
+ * when K' > 3840, which forces Zc >= 176.  Both stay 0 (stock behaviour) unless
+ * -B <1|2> / -Z <Zc> is given. */
+static int forced_bg = 0;
+static int forced_zc = 0;
+
 // 4-bit quantizer
 int8_t quantize4bit(double D, double x)
 {
@@ -129,7 +136,11 @@ one_measurement_t test_ldpc(short max_iterations,
   reset_meas(&tparity);
   reset_meas(&toutput);
   // determine number of bits in codeword
-  if (Kprime > 3840) {
+  if (forced_bg == 1) {
+    BG = 1;
+    Kb = 22;
+    nrows = 46; // parity check bits
+  } else if (Kprime > 3840) {
     BG = 1;
     Kb = 22;
     nrows = 46; // parity check bits
@@ -199,6 +210,8 @@ one_measurement_t test_ldpc(short max_iterations,
       break;
     }
   }
+  if (forced_zc > 0)
+    Zc = forced_zc; /* [ldpctest-grid] before K = Kb'-columns * Zc below */
 
   // K: Segment size = number of columns in the parity check matrix * lifting size (number of columns of the square parity check
   // sub-matrix)
@@ -600,7 +613,7 @@ int main(int argc, char *argv[])
   }
   logInit();
 
-  while ((c = getopt(argc, argv, "--:O:q:r:s:S:l:G:n:d:i:t:u:hv:X")) != -1) {
+  while ((c = getopt(argc, argv, "--:O:q:r:s:S:l:G:n:d:i:t:u:hv:XZ:B:")) != -1) {
     /* ignore long options starting with '--', option '-O' and their arguments that are handled by configmodule */
     /* with this opstring getopt returns 1 for non-option arguments, refer to 'man 3 getopt' */
     if (c == 1 || c == '-' || c == 'O')
@@ -658,6 +671,14 @@ int main(int argc, char *argv[])
       case 'v':
         ldpc_version = strdup(optarg);
         break;
+
+      case 'Z':
+        forced_zc = atoi(optarg);
+        break;
+
+      case 'B':
+        forced_bg = atoi(optarg);
+        break;
       case 'h':
       default:
         printf("CURRENTLY SUPPORTED CODE RATES: \n");
@@ -677,6 +698,8 @@ int main(int argc, char *argv[])
         printf("-i Max decoder iterations, Default: 5\n");
         printf("-u Set SNR per coded bit, Default: 0\n");
         printf("-v _XXX Set ldpc shared library version. libldpc_XXX.so will be used \n");
+        printf("-B <1|2> Force the base graph (default: from Kprime, BG1 when K' > 3840)\n");
+        printf("-Z <Zc>  Force the lifting size (default: smallest >= Kprime/Kb)\n");
         exit(1);
         break;
     }
