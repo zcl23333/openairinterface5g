@@ -442,14 +442,46 @@ void init_gNB_Tpool(int inst)
 #endif
 
   /* [ldpc-pool] upstream's dedicated LDPC encoding worker pool (--thread-pool-ldpc).
-   * Off unless the option is given, so the default path stays unchanged. */
+   * Off unless the option is given, so the default path stays unchanged.
+   *
+   * [k3-enc-core] Only X100 cores (cpu < 8) are accepted here.  The LDPC *encoder*
+   * runs 11.7x slower on an A100 core than on an X100 one (ldpctest, BG1 Zc=384,
+   * 1 code block: 124.2 us vs 10.6 us), so one 8-segment encode task costs ~1 ms on
+   * cpu >= 8.  The L1 TX thread pushes that task and blocks in join_task_ans() for
+   * 1.4-1.6 ms ([enc-ph] launchjoin=1597 cpu=55), i.e. longer than a 1 ms slot, and
+   * the DL collapses (measured: dlsch BLER 0.76, MCS 0, goodput 1.8 Mbps, UE drops
+   * and re-attaches; with the option off the same run is BLER 0.003, 128 Mbit/s).
+   * Giving this pool X100 cores is fine -- the same run is healthy again -- so the
+   * pool is only created when every core in the list is an X100 one, and otherwise
+   * the option is rejected with an explicit message and the encode stays on the
+   * main pool. */
   if (get_softmodem_params()->threadPoolLdpcConfig) {
-    initNamedTpoolInit(get_softmodem_params()->threadPoolLdpcConfig,
-                       &gNB->ldpcPool,
-                       cpumeas(CPUMEAS_GETSTATE),
-                       "Tpool-ldpc",
-                       core_mem_thread_init);
-    gNB->ldpcTpool = &gNB->ldpcPool;
+    const char *cfg = get_softmodem_params()->threadPoolLdpcConfig;
+    int a100 = 0;
+    for (const char *p = cfg; *p;) {
+      while (*p == ',' || *p == ' ')
+        p++;
+      if (!*p)
+        break;
+      if (atoi(p) >= 8)
+        a100 = 1;
+      while (*p && *p != ',')
+        p++;
+    }
+    if (a100) {
+      LOG_E(NR_PHY,
+            "[ldpc-pool] --thread-pool-ldpc \"%s\" ignored: the LDPC encoder is ~12x slower on an A100 "
+            "core (cpu >= 8) than on an X100 one (124.2 vs 10.6 us per code block), so an 8-segment encode "
+            "task would take ~1 ms and blow a 1 ms slot.  Use X100 cores (cpu < 8) for this pool.\n",
+            cfg);
+    } else {
+      initNamedTpoolInit((char *)cfg,
+                         &gNB->ldpcPool,
+                         cpumeas(CPUMEAS_GETSTATE),
+                         "Tpool-ldpc",
+                         core_mem_thread_init);
+      gNB->ldpcTpool = &gNB->ldpcPool;
+    }
   }
 
   // L1 RX result FIFO
