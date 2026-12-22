@@ -565,7 +565,7 @@ void nr_pusch_channel_estimation_batch(PHY_VARS_gNB *gNB,
     if (k == num_jobs - 1) {
       nr_pusch_antenna_processing(rdata); /* K3: last job inline */
     } else {
-      pushTpool_tag(NR_TPOOL_RX(gNB), task, "ul-ce");
+      pushTpool(NR_TPOOL_RX(gNB), task);
     }
   }
   join_task_ans(&ans);

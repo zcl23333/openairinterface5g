@@ -351,7 +351,7 @@ int nrLDPC_prepare_TB_decoding(nrLDPC_slot_decoding_parameters_t *nrLDPC_slot_de
     if ((nrLDPC_TB_decoding_parameters->C == 1 || last) && uldec_inline_enabled()) {
       nr_process_decode_segment(rdata);
     } else {
-      pushTpool_tag(nrLDPC_slot_decoding_parameters->threadPool, t, "ul-dec");
+      pushTpool(nrLDPC_slot_decoding_parameters->threadPool, t);
     }
 
     LOG_D(PHY, "Added a block to decode, in pipe: %d, rdata->c %p\n", r, rdata->c);

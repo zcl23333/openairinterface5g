@@ -50,12 +50,6 @@ void initNamedTpoolInit(char *params, tpool_t *pool, bool performanceMeas, char 
   k3_tpool_thread_init_hook = NULL; /* only this pool's workers ran it */
 }
 
-void pushTpool_tag(tpool_t* tpool, task_t task, const char *tag)
-{
-  task.tag = tag;
-  pushTpool(tpool, task);
-}
-
 /* [tpool-widx] Push to a FIXED worker.  The worker's own queue is used, so the task can
  * only run on that worker's core.  tpool->index is incremented exactly like pushTpool()
  * does, so waitTpool/pollTpool bookkeeping stays consistent. */
@@ -79,17 +73,10 @@ void pushTpool_worker(tpool_t* tpool, task_t task, int widx)
   push_not_q(&q_arr[w], task);
 }
 
-void pushTpool_worker_tag(tpool_t* tpool, task_t task, const char *tag, int widx)
-{
-  task.tag = tag;
-  pushTpool_worker(tpool, task, widx);
-}
-
 /* [tpool-grp] Spread the task over workers [first, first+count) of the pool. */
-void pushTpool_worker_grp(tpool_t* tpool, task_t task, const char *tag, int first, int count)
+void pushTpool_worker_grp(tpool_t* tpool, task_t task, int first, int count)
 {
   DevAssert(tpool != NULL);
-  task.tag = tag;
   if (tpool->len_thr == 0) {
     task.func(task.args);
     return;

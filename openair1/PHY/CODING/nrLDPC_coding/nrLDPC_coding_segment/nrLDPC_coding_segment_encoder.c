@@ -420,7 +420,7 @@ static int nrLDPC_launch_TB_encoding(nrLDPC_slot_encoding_parameters_t *nrLDPC_s
        * end up fully inline, as before. ldpc8blocks() completes its own task. */
       ldpc8blocks(perJobImpp);
     } else {
-      pushTpool_tag(nrLDPC_slot_encoding_parameters->threadPool, t, "dl-enc");
+      pushTpool(nrLDPC_slot_encoding_parameters->threadPool, t);
     }
   }
   return n_tasks;

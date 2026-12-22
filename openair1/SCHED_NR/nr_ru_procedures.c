@@ -22,9 +22,9 @@ int nr_ru_widx_rx = 1;    /* first worker of the fep group */
 int nr_ru_widx_rx_n = 2;  /* how many workers fep may use */
 
 #define NR_RU_PUSH_TX(ru, t) \
-  pushTpool_worker_grp((ru)->threadPool, (t), "fep-tx", nr_ru_widx_tx, nr_ru_widx_tx_n)
+  pushTpool_worker_grp((ru)->threadPool, (t), nr_ru_widx_tx, nr_ru_widx_tx_n)
 #define NR_RU_PUSH_RX(ru, t) \
-  pushTpool_worker_grp((ru)->threadPool, (t), "fep-rx", nr_ru_widx_rx, nr_ru_widx_rx_n)
+  pushTpool_worker_grp((ru)->threadPool, (t), nr_ru_widx_rx, nr_ru_widx_rx_n)
 /* [fep-tasks] number of FEP tasks of one slot, per direction: one task per worker of the
  * direction group (ru_config tp_cores_tx / tp_cores_rx) plus one for the caller, which
  * runs the last task inline (see the [fep-inline] call sites below).  Splitting a slot in
